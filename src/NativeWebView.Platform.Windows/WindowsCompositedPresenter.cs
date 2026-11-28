@@ -30,6 +30,8 @@ internal sealed class WindowsCompositedPresenter : INativeWebViewCompositedPrese
     private readonly WebView _owner;
     private readonly TopLevel _topLevel;
     private readonly WindowSubclassProc _cursorSubclass;
+    private readonly Action _applyUpdatesAction;
+    private readonly Action _updatePopupPositionAction;
     private readonly CancellationTokenSource _lifetime = new();
     private readonly TaskCompletionSource? _initialModeApplied;
     private readonly List<Visual> _visibilityAncestors = [];
@@ -62,6 +64,8 @@ internal sealed class WindowsCompositedPresenter : INativeWebViewCompositedPrese
             _initialModeApplied = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         _topLevel = TopLevel.GetTopLevel(owner) ?? throw new InvalidOperationException("WebView has no top-level window.");
         _cursorSubclass = OnCursorWindowMessage;
+        _applyUpdatesAction = () => _ = ApplyUpdatesAsync();
+        _updatePopupPositionAction = OnDeferredPopupPositionUpdate;
         _topLevel.ScalingChanged += OnScalingChanged;
         if (_topLevel is WindowBase window)
             window.PositionChanged += OnWindowPositionChanged;
@@ -108,7 +112,7 @@ internal sealed class WindowsCompositedPresenter : INativeWebViewCompositedPrese
         if (!_updateRunning)
         {
             _updateRunning = true;
-            Dispatcher.UIThread.Post(() => _ = ApplyUpdatesAsync());
+            Dispatcher.UIThread.Post(_applyUpdatesAction);
         }
     }
 
@@ -230,9 +234,20 @@ internal sealed class WindowsCompositedPresenter : INativeWebViewCompositedPrese
             if (WaitForResize(size, scale))
                 return;
 
-            // Keep the device and last presented surface while replacing size-dependent buffers.
+            // Keep the capture session, device, and last presented surface while replacing size-dependent buffers in place.
+            ResetResize();
+            var pixelSizeChanged = size != _browserSize;
+            if (pixelSizeChanged || scale != _browserScale)
+            {
+                _backend.ResizeComposition(this, new System.Drawing.Size(size.Width, size.Height), scale);
+                _browserSize = size;
+                _browserScale = scale;
+            }
+            if (!pixelSizeChanged || await _capture.ResizeAsync(size, _interop!, _lifetime.Token))
+                return;
+
             await ReleaseCaptureAsync(keepRendererResources: true);
-            if (!CanPresent())
+            if (!CanPresent() || _backend.IsBrowserRecovering)
                 return;
             (size, scale) = GetRequestedViewport();
         }
@@ -322,9 +337,7 @@ internal sealed class WindowsCompositedPresenter : INativeWebViewCompositedPrese
 
         var interop = await visual.Compositor.TryGetCompositionGpuInterop().AsTask().WaitAsync(_lifetime.Token);
         if (interop?.DeviceLuid is { Length: sizeof(long) } &&
-            interop.SupportedImageHandleTypes.Contains(KnownPlatformGraphicsExternalImageHandleTypes.D3D11TextureGlobalSharedHandle) &&
-            interop.GetSynchronizationCapabilities(KnownPlatformGraphicsExternalImageHandleTypes.D3D11TextureGlobalSharedHandle)
-                .HasFlag(CompositionGpuImportedImageSynchronizationCapabilities.KeyedMutex))
+            D3D11CaptureDevice.TryGetSupportedHandleType(interop) is not null)
             _interop = interop;
     }
 
@@ -497,11 +510,13 @@ internal sealed class WindowsCompositedPresenter : INativeWebViewCompositedPrese
 
         _positionUpdatePending = true;
         // Avalonia moves the native holder at AfterRender after layout changes.
-        Dispatcher.UIThread.Post(() =>
-        {
-            _positionUpdatePending = false;
-            UpdatePopupPosition();
-        }, DispatcherPriority.Background);
+        Dispatcher.UIThread.Post(_updatePopupPositionAction, DispatcherPriority.Background);
+    }
+
+    private void OnDeferredPopupPositionUpdate()
+    {
+        _positionUpdatePending = false;
+        UpdatePopupPosition();
     }
 
     private void UpdatePopupPosition()

@@ -75,9 +75,7 @@ internal sealed class WebViewGpuBenchmark(
         var interop = await compositor.TryGetCompositionGpuInterop();
         cancellationToken.ThrowIfCancellationRequested();
         if (interop?.DeviceLuid is not { Length: sizeof(long) } luid ||
-            !interop.SupportedImageHandleTypes.Contains(KnownPlatformGraphicsExternalImageHandleTypes.D3D11TextureGlobalSharedHandle) ||
-            !interop.GetSynchronizationCapabilities(KnownPlatformGraphicsExternalImageHandleTypes.D3D11TextureGlobalSharedHandle)
-                .HasFlag(CompositionGpuImportedImageSynchronizationCapabilities.KeyedMutex))
+            D3D11CaptureDevice.TryGetSupportedHandleType(interop) is null)
             throw new NotSupportedException("Avalonia's current renderer does not expose D3D11 texture interop.");
 
         _d3d = new D3D11CaptureDevice(luid);
