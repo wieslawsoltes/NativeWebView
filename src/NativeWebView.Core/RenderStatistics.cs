@@ -42,6 +42,18 @@ public sealed class NativeWebViewRenderStatistics
 
     public long NativeFrameCount { get; }
 
+    /// <summary>Gets the number of frame-arrival notifications received by the Windows composited capture session.</summary>
+    public long CompositedCaptureNotificationCount { get; init; }
+
+    /// <summary>Gets the number of dequeued frames discarded outside the Windows composited software rate limit.</summary>
+    public long CompositedDroppedFrameCount { get; init; }
+
+    /// <summary>Gets the number of frames intentionally skipped by the Windows composited software rate limit.</summary>
+    public long CompositedThrottledFrameCount { get; init; }
+
+    /// <summary>Gets the number of completed Avalonia surface updates from the Windows composited presenter.</summary>
+    public long CompositedSurfaceUpdateCount { get; init; }
+
     public long LastFrameId { get; }
 
     public DateTimeOffset? LastFrameCapturedAtUtc { get; }
@@ -65,6 +77,10 @@ public sealed class NativeWebViewRenderStatisticsTracker
     private long _captureSkippedCount;
     private long _syntheticFrameCount;
     private long _nativeFrameCount;
+    private long _compositedCaptureNotificationCount;
+    private long _compositedDroppedFrameCount;
+    private long _compositedThrottledFrameCount;
+    private long _compositedSurfaceUpdateCount;
     private long _lastFrameId;
     private DateTimeOffset? _lastFrameCapturedAtUtc;
     private NativeWebViewRenderMode _lastFrameRenderMode = NativeWebViewRenderMode.Embedded;
@@ -127,6 +143,29 @@ public sealed class NativeWebViewRenderStatisticsTracker
         }
     }
 
+    internal void MarkCompositedCaptureNotification() => Interlocked.Increment(ref _compositedCaptureNotificationCount);
+
+    internal void MarkCompositedDroppedFrames(int count) => Interlocked.Add(ref _compositedDroppedFrameCount, count);
+
+    internal void MarkCompositedThrottledFrames(int count) => Interlocked.Add(ref _compositedThrottledFrameCount, count);
+
+    internal void MarkCompositedFrame()
+    {
+        lock (_sync)
+        {
+            _captureAttemptCount++;
+            _captureSuccessCount++;
+            _nativeFrameCount++;
+            _compositedSurfaceUpdateCount++;
+            _lastFrameId++;
+            _lastFrameCapturedAtUtc = DateTimeOffset.UtcNow;
+            _lastFrameRenderMode = NativeWebViewRenderMode.Composited;
+            _lastFrameOrigin = NativeWebViewRenderFrameOrigin.NativeCapture;
+            _lastFailureMessage = null;
+            _lastFailureAtUtc = null;
+        }
+    }
+
     public NativeWebViewRenderStatistics CreateSnapshot()
     {
         lock (_sync)
@@ -143,7 +182,13 @@ public sealed class NativeWebViewRenderStatisticsTracker
                 _lastFrameRenderMode,
                 _lastFrameOrigin,
                 _lastFailureMessage,
-                _lastFailureAtUtc);
+                _lastFailureAtUtc)
+            {
+                CompositedCaptureNotificationCount = Interlocked.Read(ref _compositedCaptureNotificationCount),
+                CompositedDroppedFrameCount = Interlocked.Read(ref _compositedDroppedFrameCount),
+                CompositedThrottledFrameCount = Interlocked.Read(ref _compositedThrottledFrameCount),
+                CompositedSurfaceUpdateCount = _compositedSurfaceUpdateCount,
+            };
         }
     }
 
@@ -157,6 +202,10 @@ public sealed class NativeWebViewRenderStatisticsTracker
             _captureSkippedCount = 0;
             _syntheticFrameCount = 0;
             _nativeFrameCount = 0;
+            Interlocked.Exchange(ref _compositedCaptureNotificationCount, 0);
+            Interlocked.Exchange(ref _compositedDroppedFrameCount, 0);
+            Interlocked.Exchange(ref _compositedThrottledFrameCount, 0);
+            _compositedSurfaceUpdateCount = 0;
             _lastFrameId = 0;
             _lastFrameCapturedAtUtc = null;
             _lastFrameRenderMode = NativeWebViewRenderMode.Embedded;

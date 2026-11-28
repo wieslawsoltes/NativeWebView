@@ -8,16 +8,28 @@ The desktop sample demonstrates the full surface area of the library in an Avalo
 
 ## Desktop Feature Explorer
 
-Run the desktop sample:
+Run the desktop sample on Windows:
 
 ```bash
-dotnet run --project samples/NativeWebView.Sample.Desktop/NativeWebView.Sample.Desktop.csproj -c Debug
+dotnet run --project samples/NativeWebView.Sample.Desktop -c Release -f net11.0-windows10.0.19041.0
 ```
+
+Run it on macOS or Linux:
+
+```powershell
+dotnet run --project samples/NativeWebView.Sample.Desktop -c Release -f net11.0
+```
+
+Open **WebView Actions** (the three-dot button) and choose **Use Composited Mode**. Choose **Toggle Avalonia Overlay** to add a text box and button above the page. Open **Local Video Test** to try the mode with a generated video, or use **Open YouTube** or the address bar to load a video URL. Switch to **Embedded Mode** to compare. On Windows, switching reloads the current page.
+
+The strip beneath the browser shows the current mode, frame transport, and completed compositor updates per second. A static page can show zero updates, and a video's native frame rate can limit the update rate. On-screen FPS requires a separate measurement.
+
+In the Windows diagnostics, compare capture notifications, frames dropped by the presenter, and completed surface updates to see where frames are lost.
 
 The sample exercises:
 
 - `NativeWebView` navigation, messaging, printing, state, and native handles.
-- Render mode switching between `Embedded`, `GpuSurface`, and `Offscreen`.
+- Render mode switching between `Embedded` and `Composited` on supported configurations.
 - Managed overlay testing for airspace verification.
 - `NativeWebDialog` actions on the desktop runtime backends: Windows, macOS, and Linux.
 - `WebAuthenticationBroker` flows on desktop, plus shared controller behavior used by the mobile and browser runtime paths.
@@ -28,10 +40,11 @@ The sample exercises:
 Run the smoke path used by CI:
 
 ```bash
-dotnet run --project samples/NativeWebView.Sample.Desktop/NativeWebView.Sample.Desktop.csproj -c Debug -- --smoke
+./scripts/run-desktop-sample-smoke.sh --configuration Debug
 ```
 
 This path validates backend contracts and capability coverage with a predictable command-line flow.
+On Windows, it runs without interactive dialogs by default. Set `NATIVEWEBVIEW_DESKTOP_RUNTIME_SMOKE=1` to opt into the interactive checks.
 
 ## Diagnostics Sample
 

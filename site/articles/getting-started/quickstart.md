@@ -45,16 +45,15 @@ if (!NativeWebViewRuntime.Factory.TryCreateNativeWebViewBackend(
 }
 
 await WebViewControl.InitializeAsync();
-WebViewControl.RenderMode = NativeWebViewRenderMode.GpuSurface;
-WebViewControl.RenderFramesPerSecond = 30;
-
-if (!WebViewControl.SupportsRenderMode(WebViewControl.RenderMode))
+if (WebViewControl.SupportsRenderMode(NativeWebViewRenderMode.Composited))
 {
-    WebViewControl.RenderMode = NativeWebViewRenderMode.Embedded;
+    WebViewControl.RenderMode = NativeWebViewRenderMode.Composited;
 }
 
 WebViewControl.Navigate("https://example.com");
 ```
+
+On Windows, check composited support after the control is attached and Avalonia has initialized the window renderer. See [Render Modes](../rendering/render-modes.md) for the supported targets.
 
 If you host multiple views and need isolated browser state, assign per-instance defaults before initialization:
 
@@ -77,10 +76,11 @@ var diagnostics = NativeWebViewRuntime.GetCurrentPlatformDiagnostics();
 NativeWebViewDiagnosticsValidator.EnsureReady(diagnostics);
 ```
 
-## 4. Capture a Rendered Frame When Using Composited Modes
+## 4. Export a Composited Frame
 
 ```csharp
-if (WebViewControl.RenderMode != NativeWebViewRenderMode.Embedded)
+if (WebViewControl.RenderMode == NativeWebViewRenderMode.Composited &&
+    WebViewControl.Features.Supports(NativeWebViewFeature.RenderFrameCapture))
 {
     var frame = await WebViewControl.CaptureRenderFrameAsync();
     Console.WriteLine($"Frame: id={frame?.FrameId}, origin={frame?.Origin}, mode={frame?.RenderMode}");
@@ -152,11 +152,7 @@ webView.Navigate("https://example.com");
 
 ## 7. Sample App
 
-Run the desktop feature explorer:
-
-```bash
-dotnet run --project samples/NativeWebView.Sample.Desktop/NativeWebView.Sample.Desktop.csproj -c Debug
-```
+Run the [desktop feature explorer](sample-feature-explorer.md) with the target for your operating system.
 
 ## Next
 

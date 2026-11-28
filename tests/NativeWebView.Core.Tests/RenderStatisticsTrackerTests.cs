@@ -45,6 +45,28 @@ public sealed class RenderStatisticsTrackerTests
     }
 
     [Fact]
+    public void Tracker_RecordsWindowsCompositedStagesIndependently()
+    {
+        var tracker = new NativeWebViewRenderStatisticsTracker();
+
+        tracker.MarkCompositedCaptureNotification();
+        tracker.MarkCompositedCaptureNotification();
+        tracker.MarkCompositedCaptureNotification();
+        tracker.MarkCompositedCaptureNotification();
+        tracker.MarkCompositedDroppedFrames(2);
+        tracker.MarkCompositedThrottledFrames(1);
+        tracker.MarkCompositedFrame();
+
+        var snapshot = tracker.CreateSnapshot();
+        Assert.Equal(4, snapshot.CompositedCaptureNotificationCount);
+        Assert.Equal(2, snapshot.CompositedDroppedFrameCount);
+        Assert.Equal(1, snapshot.CompositedThrottledFrameCount);
+        Assert.Equal(1, snapshot.CompositedSurfaceUpdateCount);
+        Assert.Equal(1, snapshot.NativeFrameCount);
+        Assert.Equal(NativeWebViewRenderMode.Composited, snapshot.LastFrameRenderMode);
+    }
+
+    [Fact]
     public void Tracker_Reset_ClearsAllState()
     {
         var tracker = new NativeWebViewRenderStatisticsTracker();
@@ -58,6 +80,10 @@ public sealed class RenderStatisticsTrackerTests
             renderMode: NativeWebViewRenderMode.GpuSurface,
             origin: NativeWebViewRenderFrameOrigin.SyntheticFallback,
             isSynthetic: true));
+        tracker.MarkCompositedCaptureNotification();
+        tracker.MarkCompositedDroppedFrames(1);
+        tracker.MarkCompositedThrottledFrames(1);
+        tracker.MarkCompositedFrame();
 
         tracker.Reset();
         var snapshot = tracker.CreateSnapshot();
@@ -68,6 +94,10 @@ public sealed class RenderStatisticsTrackerTests
         Assert.Equal(0, snapshot.CaptureSkippedCount);
         Assert.Equal(0, snapshot.SyntheticFrameCount);
         Assert.Equal(0, snapshot.NativeFrameCount);
+        Assert.Equal(0, snapshot.CompositedCaptureNotificationCount);
+        Assert.Equal(0, snapshot.CompositedDroppedFrameCount);
+        Assert.Equal(0, snapshot.CompositedThrottledFrameCount);
+        Assert.Equal(0, snapshot.CompositedSurfaceUpdateCount);
         Assert.Equal(0, snapshot.LastFrameId);
         Assert.Null(snapshot.LastFrameCapturedAtUtc);
         Assert.Equal(NativeWebViewRenderMode.Embedded, snapshot.LastFrameRenderMode);

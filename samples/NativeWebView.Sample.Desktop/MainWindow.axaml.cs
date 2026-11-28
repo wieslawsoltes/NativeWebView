@@ -23,6 +23,10 @@ public partial class MainWindow : Window
     private const int MaxEventLogEntries = 500;
 
     private readonly Queue<string> _eventLogEntries = new();
+    private readonly DispatcherTimer _renderStatusTimer = new() { Interval = TimeSpan.FromSeconds(1) };
+    private long _lastRenderStatusTime;
+    private long _lastNativeFrameCount;
+    private NativeWebViewFrameTransport _lastFrameTransport;
     private NativeWebDialog? _dialog;
     private LocalDownloadTestServer? _downloadTestServer;
     private DownloadTraceListener? _downloadTraceListener;
@@ -63,12 +67,14 @@ public partial class MainWindow : Window
         Trace.Listeners.Add(_downloadTraceListener);
         ConfigureDefaults();
         AttachWebViewEvents();
+        _renderStatusTimer.Tick += (_, _) => UpdateRenderModeStatus();
         Opened += OnOpened;
     }
 
     protected override void OnClosed(EventArgs e)
     {
         base.OnClosed(e);
+        _renderStatusTimer.Stop();
 
         _dialog?.Dispose();
         if (_downloadTraceListener is not null)
@@ -93,6 +99,8 @@ public partial class MainWindow : Window
 
     private async void OnOpened(object? sender, EventArgs e)
     {
+        UpdateRenderModeStatus();
+        _renderStatusTimer.Start();
         await InitializeSampleAsync();
     }
 
@@ -277,12 +285,12 @@ public partial class MainWindow : Window
         WebViewControl.NavigationStarted += (_, e) =>
         {
             ClearFaviconUi(invalidatePendingRequests: true);
-            AddLog($"NavigationStarted: uri={e.Uri}");
+            AddLog($"NavigationStarted: uri={FormatNavigationUri(e.Uri)}");
         };
 
         WebViewControl.NavigationCompleted += (_, e) =>
         {
-            AddLog($"NavigationCompleted: uri={e.Uri}, success={e.IsSuccess}, status={e.HttpStatusCode}");
+            AddLog($"NavigationCompleted: uri={FormatNavigationUri(e.Uri)}, success={e.IsSuccess}, status={e.HttpStatusCode}");
             if (e.IsSuccess)
             {
                 _ = RefreshFaviconAsync("NavigationCompleted");
@@ -311,7 +319,7 @@ public partial class MainWindow : Window
             AddLog($"NewWindowRequested: uri={e.Uri}");
 
         WebViewControl.WebResourceRequested += (_, e) =>
-            AddLog($"WebResourceRequested: method={e.Method}, uri={e.Uri}");
+            AddLog($"WebResourceRequested: method={e.Method}, uri={FormatNavigationUri(e.Uri)}");
 
         WebViewControl.ContextMenuRequested += (sender, e) =>
             AddLog(
@@ -364,6 +372,14 @@ public partial class MainWindow : Window
         using var deferral = e.GetDeferral();
         try
         {
+            if (_platform == NativeWebViewPlatform.Windows && e.DestinationPath is { } destination &&
+                !string.IsNullOrWhiteSpace(destination))
+            {
+                if (WebViewControl.TryGetDownloadManager(out var downloads) && downloads is not null)
+                    await ReplaceDownloadDialog.ConfirmIfOccupiedAsync(this, downloads, e, destination);
+                return;
+            }
+
             var storageProvider = StorageProvider;
             if (storageProvider?.CanSave is not true)
             {
@@ -609,6 +625,7 @@ public partial class MainWindow : Window
         {
             RenderMode = WebViewControl.RenderMode,
             RenderFramesPerSecond = WebViewControl.RenderFramesPerSecond,
+            CompositedFrameRateLimit = WebViewControl.CompositedFrameRateLimit,
         };
 
         AttachPreservedPresenterEvents(presenter);
@@ -706,8 +723,7 @@ public partial class MainWindow : Window
         var modes = new[]
         {
             NativeWebViewRenderMode.Embedded,
-            NativeWebViewRenderMode.GpuSurface,
-            NativeWebViewRenderMode.Offscreen,
+            NativeWebViewRenderMode.Composited,
         };
         var startIndex = Array.IndexOf(modes, current);
 
@@ -863,7 +879,7 @@ public partial class MainWindow : Window
         stateBuilder.Append("WebView State").AppendLine()
             .Append("Lifecycle: ").AppendLine(WebViewControl.LifecycleState.ToString())
             .Append("Initialized: ").AppendLine(WebViewControl.IsInitialized.ToString(CultureInfo.InvariantCulture))
-            .Append("Current URL: ").AppendLine(WebViewControl.CurrentUrl?.ToString() ?? "<null>")
+            .Append("Current URL: ").AppendLine(FormatNavigationUri(WebViewControl.CurrentUrl))
             .Append("Favicon Feature: ").AppendLine(WebViewControl.Features.Supports(NativeWebViewFeature.Favicon).ToString(CultureInfo.InvariantCulture))
             .Append("Favicon URI: ").AppendLine(_lastFaviconUri?.ToString() ?? "<null>")
             .Append("Favicon Format: ").AppendLine(_lastFaviconFormat?.ToString() ?? "<null>")
@@ -880,11 +896,12 @@ public partial class MainWindow : Window
             .Append("HeaderString: ").AppendLine(WebViewControl.HeaderString ?? "<null>")
             .Append("UserAgentString: ").AppendLine(WebViewControl.UserAgentString ?? "<null>")
             .Append("RenderMode: ").AppendLine(WebViewControl.RenderMode.ToString())
+            .Append("FrameTransport: ").AppendLine(WebViewControl.FrameTransport.ToString())
             .Append("RenderFramesPerSecond: ").AppendLine(WebViewControl.RenderFramesPerSecond.ToString(CultureInfo.InvariantCulture))
+            .Append("CompositedFrameRateLimit: ").AppendLine(WebViewControl.CompositedFrameRateLimit?.ToString(CultureInfo.InvariantCulture) ?? "Automatic")
             .Append("CompositedPassthroughOverride: ").AppendLine(FormatPassthroughOverride(WebViewControl.MacOsCompositedPassthroughOverride))
             .Append("SupportsRenderMode(Embedded): ").AppendLine(WebViewControl.SupportsRenderMode(NativeWebViewRenderMode.Embedded).ToString(CultureInfo.InvariantCulture))
-            .Append("SupportsRenderMode(GpuSurface): ").AppendLine(WebViewControl.SupportsRenderMode(NativeWebViewRenderMode.GpuSurface).ToString(CultureInfo.InvariantCulture))
-            .Append("SupportsRenderMode(Offscreen): ").AppendLine(WebViewControl.SupportsRenderMode(NativeWebViewRenderMode.Offscreen).ToString(CultureInfo.InvariantCulture))
+            .Append("SupportsRenderMode(Composited): ").AppendLine(WebViewControl.SupportsRenderMode(NativeWebViewRenderMode.Composited).ToString(CultureInfo.InvariantCulture))
             .Append("IsUsingSyntheticFrameSource: ").AppendLine(WebViewControl.IsUsingSyntheticFrameSource.ToString(CultureInfo.InvariantCulture))
             .Append("RenderDiagnosticsMessage: ").AppendLine(WebViewControl.RenderDiagnosticsMessage ?? "<null>")
             .Append("RenderStats.Attempts: ").AppendLine(renderStats.CaptureAttemptCount.ToString(CultureInfo.InvariantCulture))
@@ -893,6 +910,10 @@ public partial class MainWindow : Window
             .Append("RenderStats.Skipped: ").AppendLine(renderStats.CaptureSkippedCount.ToString(CultureInfo.InvariantCulture))
             .Append("RenderStats.SyntheticFrames: ").AppendLine(renderStats.SyntheticFrameCount.ToString(CultureInfo.InvariantCulture))
             .Append("RenderStats.NativeFrames: ").AppendLine(renderStats.NativeFrameCount.ToString(CultureInfo.InvariantCulture))
+            .Append("RenderStats.CompositedCaptureNotifications: ").AppendLine(renderStats.CompositedCaptureNotificationCount.ToString(CultureInfo.InvariantCulture))
+            .Append("RenderStats.CompositedDroppedFrames: ").AppendLine(renderStats.CompositedDroppedFrameCount.ToString(CultureInfo.InvariantCulture))
+            .Append("RenderStats.CompositedThrottledFrames: ").AppendLine(renderStats.CompositedThrottledFrameCount.ToString(CultureInfo.InvariantCulture))
+            .Append("RenderStats.CompositedSurfaceUpdates: ").AppendLine(renderStats.CompositedSurfaceUpdateCount.ToString(CultureInfo.InvariantCulture))
             .Append("RenderStats.LastFrameId: ").AppendLine(renderStats.LastFrameId.ToString(CultureInfo.InvariantCulture))
             .Append("RenderStats.LastFrameCapturedAtUtc: ").AppendLine(renderStats.LastFrameCapturedAtUtc?.ToString("O", CultureInfo.InvariantCulture) ?? "<null>")
             .Append("RenderStats.LastFrameRenderMode: ").AppendLine(renderStats.LastFrameRenderMode.ToString())
@@ -1391,15 +1412,29 @@ public partial class MainWindow : Window
         SetRenderMode(NativeWebViewRenderMode.Embedded);
     }
 
-    private void UseGpuSurfaceRenderModeMenuItemOnClick(object? sender, RoutedEventArgs e)
+    private void UseCompositedRenderModeMenuItemOnClick(object? sender, RoutedEventArgs e)
     {
-        SetRenderMode(NativeWebViewRenderMode.GpuSurface);
+        SetRenderMode(NativeWebViewRenderMode.Composited);
     }
 
-    private void UseOffscreenRenderModeMenuItemOnClick(object? sender, RoutedEventArgs e)
+    private void OpenYouTubeMenuItemOnClick(object? sender, RoutedEventArgs e)
     {
-        SetRenderMode(NativeWebViewRenderMode.Offscreen);
+        UrlTextBox.Text = "https://www.youtube.com/";
+        NavigateButtonOnClick(sender, e);
     }
+
+    private async void OpenLocalVideoTestMenuItemOnClick(object? sender, RoutedEventArgs e)
+    {
+        await RunWebViewActionAsync("Open Local Video Test", async () =>
+        {
+            await EnsureWebViewInitializedAsync();
+            UrlTextBox.Text = string.Empty;
+            WebViewControl.Navigate(new Uri("data:text/html;charset=utf-8," + Uri.EscapeDataString(RenderingTestPage.Html)));
+        });
+    }
+
+    private static string FormatNavigationUri(Uri? uri) =>
+        uri is { IsAbsoluteUri: true, Scheme: "data" } ? "<inline document>" : uri?.ToString() ?? "<null>";
 
     private async void LoadPreservedInstanceButtonOnClick(object? sender, RoutedEventArgs e)
     {
@@ -1496,14 +1531,51 @@ public partial class MainWindow : Window
             }
 
             WebViewControl.RenderMode = renderMode;
+            UpdateRenderModeStatus();
             ApplyPreservedRenderMode(renderMode);
         });
+    }
+
+    private void UpdateRenderModeStatus()
+    {
+        var supportsComposition = WebViewControl.SupportsRenderMode(NativeWebViewRenderMode.Composited);
+        UseCompositedRenderModeButton.IsEnabled = supportsComposition;
+        ToolTip.SetTip(UseCompositedRenderModeButton, supportsComposition ? null :
+            OperatingSystem.IsWindows()
+                ? "Requires Windows Graphics Capture and an Avalonia renderer that supports shared D3D11 textures."
+                : "Composited mode is unavailable on this backend.");
+        var transport = WebViewControl.FrameTransport;
+        var statistics = WebViewControl.RenderStatistics;
+        var count = transport == NativeWebViewFrameTransport.SharedGpuTexture
+            ? statistics.CompositedSurfaceUpdateCount
+            : statistics.NativeFrameCount;
+        var time = Stopwatch.GetTimestamp();
+        var elapsedSeconds = Stopwatch.GetElapsedTime(_lastRenderStatusTime, time).TotalSeconds;
+        var framesPerSecond = _lastFrameTransport == transport && elapsedSeconds > 0
+            ? Math.Max(0, count - _lastNativeFrameCount) / elapsedSeconds : 0;
+        _lastRenderStatusTime = time;
+        _lastNativeFrameCount = count;
+        _lastFrameTransport = transport;
+        RenderModeStatusTextBlock.Text = transport != NativeWebViewFrameTransport.None
+            ? FormattableString.Invariant($"Composited · {transport} · {framesPerSecond:F1} updates/s")
+            : WebViewControl.RenderDiagnosticsMessage ?? WebViewControl.RenderMode.ToString();
     }
 
     private void ChangeRenderFps(int delta)
     {
         RunWebViewAction($"Change Render FPS ({delta:+#;-#;0})", () =>
         {
+            if (WebViewControl.Platform == NativeWebViewPlatform.Windows &&
+                WebViewControl.RenderMode == NativeWebViewRenderMode.Composited)
+            {
+                var limit = Math.Clamp((WebViewControl.CompositedFrameRateLimit ?? 60) + delta, 1, 60);
+                WebViewControl.CompositedFrameRateLimit = limit < 60 ? limit : null;
+                AddLog(WebViewControl.CompositedFrameRateLimit is { } fps
+                    ? $"Composited presentation limited to {fps} FPS."
+                    : "Composited presentation uses the default rate.");
+                return;
+            }
+
             var value = Math.Clamp(WebViewControl.RenderFramesPerSecond + delta, 1, 60);
             WebViewControl.RenderFramesPerSecond = value;
             AddLog($"Render FPS set to {value}.");

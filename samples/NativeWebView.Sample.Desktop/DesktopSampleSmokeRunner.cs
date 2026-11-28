@@ -394,6 +394,6 @@ internal static class DesktopSampleSmokeRunner
         var isCi = string.Equals(Environment.GetEnvironmentVariable("CI"), "true", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(Environment.GetEnvironmentVariable("CI"), "1", StringComparison.OrdinalIgnoreCase);
 
-        return !isCi || platform == NativeWebViewPlatform.MacOS;
+        return platform == NativeWebViewPlatform.MacOS || (!isCi && platform != NativeWebViewPlatform.Windows);
     }
 }

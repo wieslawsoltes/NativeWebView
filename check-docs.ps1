@@ -17,27 +17,28 @@ function Find-GeneratedHtmlMatches {
     )
 
     if (Get-Command rg -ErrorAction SilentlyContinue) {
-        $arguments = @('-n')
+        $arguments = @('-n', '--no-ignore', '-g', '*.html')
         if ($Fixed) {
             $arguments += '-F'
-        }
-        else {
-            $arguments += '-e'
         }
 
         if ($CaseSensitive) {
             $arguments += '--case-sensitive'
         }
 
-        $arguments += $Pattern
+        $arguments += @('-e', $Pattern)
         $arguments += $Paths
-        return & rg @arguments
+        $found = & rg @arguments
+        if ($LASTEXITCODE -gt 1) {
+            throw "Unable to search generated HTML with ripgrep (exit code $LASTEXITCODE)."
+        }
+        return $found
     }
 
     $matches = @()
-    foreach ($path in $Paths) {
+    foreach ($file in Get-ChildItem -LiteralPath $Paths -Filter '*.html' -Recurse -File) {
         $selectStringParams = @{
-            Path        = $path
+            LiteralPath = $file.FullName
             Pattern     = $Pattern
             AllMatches  = $true
             SimpleMatch = $Fixed.IsPresent
@@ -90,11 +91,10 @@ foreach ($file in $requiredFiles) {
     }
 }
 
-$htmlFiles = Get-ChildItem -Path $docRoot -Filter *.html -Recurse -File | ForEach-Object { $_.FullName }
-$narrativeHtmlFiles = @((Join-Path $docRoot 'index.html'))
-$narrativeHtmlFiles += Get-ChildItem -Path (Join-Path $docRoot 'articles') -Filter *.html -Recurse -File | ForEach-Object { $_.FullName }
+$htmlPaths = @($docRoot)
+$narrativeHtmlPaths = @((Join-Path $docRoot 'index.html'), (Join-Path $docRoot 'articles'))
 
-$rawMarkdownLinks = Find-GeneratedHtmlMatches -Pattern 'href="[^"]*\.md([?#"][^"]*)?"' -Paths $htmlFiles
+$rawMarkdownLinks = Find-GeneratedHtmlMatches -Pattern 'href="[^"]*\.md([?#"][^"]*)?"' -Paths $htmlPaths
 if ($rawMarkdownLinks) {
     $internalMarkdownLinks = $rawMarkdownLinks | Where-Object { $_ -notmatch 'href="https?://' }
     if ($internalMarkdownLinks) {
@@ -103,13 +103,13 @@ if ($rawMarkdownLinks) {
     }
 }
 
-$readmeRoutes = Find-GeneratedHtmlMatches -Pattern 'href="[^"]*/readme([?#"][^"]*)?"' -Paths $htmlFiles
+$readmeRoutes = Find-GeneratedHtmlMatches -Pattern 'href="[^"]*/readme([?#"][^"]*)?"' -Paths $htmlPaths
 if ($readmeRoutes) {
     $joinedReadmeRoutes = $readmeRoutes -join "`n"
     throw "Generated docs contain /readme routes instead of directory routes.`n$joinedReadmeRoutes"
 }
 
-$staleApiRoutes = Find-GeneratedHtmlMatches -Pattern 'href="[^"]*/api/index\.md([?#"][^"]*)?"' -Paths $htmlFiles
+$staleApiRoutes = Find-GeneratedHtmlMatches -Pattern 'href="[^"]*/api/index\.md([?#"][^"]*)?"' -Paths $htmlPaths
 if ($staleApiRoutes) {
     $joinedStaleApiRoutes = $staleApiRoutes -join "`n"
     throw "Generated docs contain stale /api/index.md links.`n$joinedStaleApiRoutes"
@@ -121,19 +121,19 @@ if ($rawMarkdownOutputs.Count -gt 0) {
     throw "Generated docs still contain raw .md article outputs.`n$paths"
 }
 
-$oldGitHubRepoMatches = Find-GeneratedHtmlMatches -Pattern $legacyGitHubRepoUrl -Paths $narrativeHtmlFiles -Fixed
+$oldGitHubRepoMatches = Find-GeneratedHtmlMatches -Pattern $legacyGitHubRepoUrl -Paths $narrativeHtmlPaths -Fixed -CaseSensitive
 if ($oldGitHubRepoMatches) {
     $joinedOldGitHubRepoMatches = $oldGitHubRepoMatches -join "`n"
     throw "Generated docs still contain the legacy GitHub repository URL.`n$joinedOldGitHubRepoMatches"
 }
 
-$oldPagesUrlMatches = Find-GeneratedHtmlMatches -Pattern $legacyPagesUrl -Paths $narrativeHtmlFiles -Fixed
+$oldPagesUrlMatches = Find-GeneratedHtmlMatches -Pattern $legacyPagesUrl -Paths $narrativeHtmlPaths -Fixed -CaseSensitive
 if ($oldPagesUrlMatches) {
     $joinedOldPagesUrlMatches = $oldPagesUrlMatches -join "`n"
     throw "Generated docs still contain the legacy GitHub Pages URL.`n$joinedOldPagesUrlMatches"
 }
 
-$oldBasepathMatches = Find-GeneratedHtmlMatches -Pattern $legacyBasepathPattern -Paths $htmlFiles
+$oldBasepathMatches = Find-GeneratedHtmlMatches -Pattern $legacyBasepathPattern -Paths $htmlPaths -CaseSensitive
 if ($oldBasepathMatches) {
     $joinedOldBasepathMatches = $oldBasepathMatches -join "`n"
     throw "Generated docs still contain the legacy production base path.`n$joinedOldBasepathMatches"

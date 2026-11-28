@@ -20,8 +20,6 @@ title: "Browser"
 ## Platform Engine Capability
 
 - Embedded view
-- GPU surface rendering
-- Offscreen rendering
 - Authentication broker
 - New window interception
 - Environment and controller options

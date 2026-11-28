@@ -104,7 +104,6 @@ public sealed class LinuxNativeWebViewBackend
     private nint _userContentManager;
 
     private int _historyIndex = -1;
-    private long _frameSequence;
 
     private bool _isStubInitialized;
     private bool _isRuntimeInitialized;
@@ -736,13 +735,7 @@ public sealed class LinuxNativeWebViewBackend
 
     public bool SupportsRenderMode(NativeWebViewRenderMode renderMode)
     {
-        return renderMode switch
-        {
-            NativeWebViewRenderMode.Embedded => Features.Supports(NativeWebViewFeature.EmbeddedView),
-            NativeWebViewRenderMode.GpuSurface => Features.Supports(NativeWebViewFeature.GpuSurfaceRendering),
-            NativeWebViewRenderMode.Offscreen => Features.Supports(NativeWebViewFeature.OffscreenRendering),
-            _ => false,
-        };
+        return renderMode == NativeWebViewRenderMode.Embedded && Features.Supports(NativeWebViewFeature.EmbeddedView);
     }
 
     public Task<NativeWebViewRenderFrame?> CaptureFrameAsync(
@@ -754,19 +747,7 @@ public sealed class LinuxNativeWebViewBackend
         EnsureNotDisposed();
         ArgumentNullException.ThrowIfNull(request);
 
-        if (renderMode == NativeWebViewRenderMode.Embedded || !SupportsRenderMode(renderMode))
-        {
-            return Task.FromResult<NativeWebViewRenderFrame?>(null);
-        }
-
-        return Task.FromResult<NativeWebViewRenderFrame?>(
-            NativeWebViewBackendSupport.CreateSyntheticRenderFrame(
-                Platform,
-                _currentUrl,
-                ref _frameSequence,
-                renderMode,
-                request.PixelWidth,
-                request.PixelHeight));
+        return Task.FromResult<NativeWebViewRenderFrame?>(null);
     }
 
     public bool TryGetPlatformHandle(out NativePlatformHandle handle)

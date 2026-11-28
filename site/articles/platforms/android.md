@@ -21,8 +21,6 @@ title: "Android"
 ## Platform Engine Capability
 
 - Embedded view
-- GPU surface rendering
-- Offscreen rendering
 - Authentication broker
 - Context menu and zoom
 - New window interception

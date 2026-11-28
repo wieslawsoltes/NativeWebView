@@ -121,7 +121,6 @@ public sealed class IOSNativeWebViewBackend
     private Uri? _pendingNavigationUri;
 
     private int _historyIndex = -1;
-    private long _frameSequence;
 
     private bool _isStubInitialized;
     private bool _isRuntimeInitialized;
@@ -591,7 +590,7 @@ public sealed class IOSNativeWebViewBackend
 
     public bool SupportsRenderMode(NativeWebViewRenderMode renderMode)
     {
-        return renderMode is NativeWebViewRenderMode.GpuSurface or NativeWebViewRenderMode.Offscreen;
+        return renderMode == NativeWebViewRenderMode.Embedded && Features.Supports(NativeWebViewFeature.EmbeddedView);
     }
 
     public Task<NativeWebViewRenderFrame?> CaptureFrameAsync(
@@ -602,20 +601,7 @@ public sealed class IOSNativeWebViewBackend
         cancellationToken.ThrowIfCancellationRequested();
         EnsureNotDisposed();
 
-        if (!SupportsRenderMode(renderMode) || renderMode == NativeWebViewRenderMode.Embedded)
-        {
-            return Task.FromResult<NativeWebViewRenderFrame?>(null);
-        }
-
-        var frame = NativeWebViewBackendSupport.CreateSyntheticRenderFrame(
-            Platform,
-            _currentUrl,
-            ref _frameSequence,
-            renderMode,
-            request.PixelWidth,
-            request.PixelHeight);
-
-        return Task.FromResult<NativeWebViewRenderFrame?>(frame);
+        return Task.FromResult<NativeWebViewRenderFrame?>(null);
     }
 
     public bool TryGetPlatformHandle(out NativePlatformHandle handle)

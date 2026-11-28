@@ -20,7 +20,7 @@ By the end of this section you will have:
 - An Avalonia window hosting `NativeWebView`.
 - Platform backend registration for the current runtime.
 - Runtime readiness checks before first navigation.
-- A working choice between `Embedded`, `GpuSurface`, and `Offscreen` render modes.
+- A choice between `Embedded` and `Composited` rendering on supported backends.
 - Clear handoff points to `NativeWebDialog` for desktop popup windows and `WebAuthenticationBroker` for auth callback flows.
 
 ## Recommended Learning Path
@@ -44,8 +44,7 @@ Mobile and workload-specific note: the iOS and Android runtime paths come from t
 Choose the render mode next:
 
 - `Embedded`: best native fidelity and input behavior.
-- `GpuSurface`: composited capture path for reduced airspace issues while staying GPU-backed.
-- `Offscreen`: fully managed composition path for overlays, captures, and host-controlled layering.
+- `Composited` draws live browser content inside Avalonia for overlays and host-controlled layering.
 
 ## Operational Model
 

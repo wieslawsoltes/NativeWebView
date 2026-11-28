@@ -23,6 +23,7 @@ internal static class MacOSPlatformFeatures
         NativeWebViewFeature.WebMessageChannel |
         NativeWebViewFeature.GpuSurfaceRendering |
         NativeWebViewFeature.OffscreenRendering |
+        NativeWebViewFeature.CompositedRendering |
         NativeWebViewFeature.RenderFrameCapture |
         NativeWebViewFeature.EmbeddedSnapshotCapture |
         NativeWebViewFeature.Favicon |

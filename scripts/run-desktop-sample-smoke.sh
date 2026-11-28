@@ -21,7 +21,12 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-cmd=(dotnet run --project samples/NativeWebView.Sample.Desktop/NativeWebView.Sample.Desktop.csproj -c "$configuration" --framework "${NATIVEWEBVIEW_FRAMEWORK:-net11.0}")
+framework="${NATIVEWEBVIEW_FRAMEWORK:-net11.0}"
+if [[ "${OS:-}" == "Windows_NT" && "$framework" =~ ^net(10|11)\.0$ ]]; then
+  framework+="-windows10.0.19041.0"
+fi
+
+cmd=(dotnet run --project samples/NativeWebView.Sample.Desktop/NativeWebView.Sample.Desktop.csproj -c "$configuration" --framework "$framework")
 if [[ "$no_build" == "true" ]]; then
   cmd+=(--no-build)
 fi

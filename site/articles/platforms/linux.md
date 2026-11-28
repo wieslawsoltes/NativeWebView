@@ -20,8 +20,7 @@ title: "Linux"
 ## Platform Engine Capability
 
 - Embedded view
-- GPU surface rendering
-- Offscreen rendering
+- Embedded viewport snapshots
 - Dialog
 - Authentication broker
 - Context menu and zoom

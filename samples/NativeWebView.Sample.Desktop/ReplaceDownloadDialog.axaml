@@ -1,0 +1,21 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        x:Class="NativeWebView.Sample.Desktop.ReplaceDownloadDialog"
+        Title="Replace existing file?"
+        Width="440"
+        SizeToContent="Height"
+        CanResize="False"
+        ShowInTaskbar="False"
+        WindowStartupLocation="CenterOwner">
+    <StackPanel Margin="20" Spacing="14">
+        <TextBlock Text="A file already exists at this location. Replace it with the download?"
+                   TextWrapping="Wrap" />
+        <ScrollViewer MaxHeight="110" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
+            <SelectableTextBlock x:Name="DestinationPathText" TextWrapping="Wrap" />
+        </ScrollViewer>
+        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Spacing="8">
+            <Button x:Name="KeepExistingButton" Content="Cancel" IsCancel="True" IsDefault="True" Click="OnCancel" />
+            <Button x:Name="ReplaceButton" Content="Replace" Click="OnReplace" />
+        </StackPanel>
+    </StackPanel>
+</Window>

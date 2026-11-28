@@ -20,7 +20,7 @@ Companion surfaces are available when embedding is not the right fit: [`NativeWe
 - Favicon change notifications and favicon byte retrieval where supported, including raw SVG assets through the `Original` format.
 - Download queue access where supported.
 - Native handle interop.
-- Airspace-mitigation render modes: `Embedded`, `GpuSurface`, and `Offscreen`.
+- Rendering modes include `Embedded` and, where supported, `Composited` for Avalonia overlays.
 
 ## Key Properties
 
@@ -32,7 +32,8 @@ Companion surfaces are available when embedding is not the right fit: [`NativeWe
 | `CanGoBack`, `CanGoForward` | Navigation history state. |
 | `IsDevToolsEnabled`, `IsContextMenuEnabled`, `IsStatusBarEnabled`, `IsZoomControlEnabled` | Capability-backed runtime toggles. |
 | `ZoomFactor`, `HeaderString`, `UserAgentString` | Backend behavior configuration. |
-| `RenderMode`, `RenderFramesPerSecond` | Render strategy and frame pump rate for composited modes. |
+| `RenderMode`, `RenderFramesPerSecond` | Render strategy and capture rate for the bitmap frame pump. |
+| `CompositedFrameRateLimit` | Optional presentation rate limit for the Windows Composited GPU presenter. |
 | `IsUsingSyntheticFrameSource`, `RenderDiagnosticsMessage`, `RenderStatistics` | Composition diagnostics and capture statistics. |
 | `MacOsCompositedPassthroughOverride` | Manual passthrough override for macOS composited mode. |
 

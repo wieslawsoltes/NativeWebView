@@ -409,7 +409,7 @@ internal sealed class MacOSNativeWebViewHost : IDisposable, INativeNavigationSta
 
     public bool SupportsRenderMode(NativeWebViewRenderMode renderMode)
     {
-        return renderMode is NativeWebViewRenderMode.GpuSurface or NativeWebViewRenderMode.Offscreen;
+        return renderMode is NativeWebViewRenderMode.Composited or NativeWebViewRenderMode.GpuSurface or NativeWebViewRenderMode.Offscreen;
     }
 
     public void SetRenderMode(NativeWebViewRenderMode renderMode)
