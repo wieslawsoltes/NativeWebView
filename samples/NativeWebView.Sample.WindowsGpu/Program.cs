@@ -11,10 +11,10 @@ internal static class Program
     [STAThread]
     public static int Main(string[] args)
     {
-        var settings = new BenchmarkSettings(1920, 1080, 0);
+        var settings = new BenchmarkSettings(1920, 1080, 0, UseInteropFallback: false);
         if (args.Length != 0 && !BenchmarkSettings.TryParse(args, out settings))
         {
-            Console.Error.WriteLine("Usage: NativeWebView.Sample.WindowsGpu [pixel-width pixel-height seconds]");
+            Console.Error.WriteLine("Usage: NativeWebView.Sample.WindowsGpu [pixel-width pixel-height seconds [--interop]]");
             return 2;
         }
 
@@ -24,18 +24,34 @@ internal static class Program
             .StartWithClassicDesktopLifetime([]);
     }
 
-    internal record struct BenchmarkSettings(int Width, int Height, int Seconds)
+    internal record struct BenchmarkSettings(int Width, int Height, int Seconds, bool UseInteropFallback = false)
     {
         public static bool TryParse(string[] args, out BenchmarkSettings settings)
         {
             settings = default;
-            if (args.Length != 3 ||
-                !int.TryParse(args[0], CultureInfo.InvariantCulture, out var width) || width is < 1 or > 7680 ||
-                !int.TryParse(args[1], CultureInfo.InvariantCulture, out var height) || height is < 1 or > 4320 ||
-                !int.TryParse(args[2], CultureInfo.InvariantCulture, out var seconds) || seconds is < 0 or > 600)
+            var useInterop = false;
+            var positional = new List<string>(3);
+            foreach (var arg in args)
+            {
+                if (string.Equals(arg, "--interop", StringComparison.OrdinalIgnoreCase))
+                    useInterop = true;
+                else
+                    positional.Add(arg);
+            }
+
+            if (positional.Count == 0 && useInterop)
+            {
+                settings = new BenchmarkSettings(1920, 1080, 0, UseInteropFallback: true);
+                return true;
+            }
+
+            if (positional.Count != 3 ||
+                !int.TryParse(positional[0], CultureInfo.InvariantCulture, out var width) || width is < 1 or > 7680 ||
+                !int.TryParse(positional[1], CultureInfo.InvariantCulture, out var height) || height is < 1 or > 4320 ||
+                !int.TryParse(positional[2], CultureInfo.InvariantCulture, out var seconds) || seconds is < 0 or > 600)
                 return false;
 
-            settings = new BenchmarkSettings(width, height, seconds);
+            settings = new BenchmarkSettings(width, height, seconds, useInterop);
             return true;
         }
     }

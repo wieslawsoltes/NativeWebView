@@ -123,7 +123,7 @@ Exact `UserDataFolder`/`CacheFolder`/`CookieDataFolder`/`SessionDataFolder` beha
 ## Rendering Modes
 
 - `Embedded` keeps the native child view hosted directly for maximum fidelity.
-- `Composited` draws live browser content inside the Avalonia visual tree. Windows uses shared D3D11 textures in a Windows-targeted build. macOS uses a reusable bitmap.
+- `Composited` draws live browser content inside the Avalonia visual tree. In a Windows-targeted build, Windows automatically uses a zero-copy ANGLE/Skia GPU texture path when available and falls back automatically to Avalonia `ICompositionGpuInterop` shared D3D11 textures, running uncapped at the display refresh rate by default (`CompositedFrameRateLimit = null`). macOS uses a reusable bitmap.
 - `GpuSurface` and `Offscreen` retain their existing enum values for compatibility. Use `Composited` for new code.
 
 Useful runtime APIs:

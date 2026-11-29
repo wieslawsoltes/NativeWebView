@@ -32,8 +32,8 @@ Companion surfaces are available when embedding is not the right fit: [`NativeWe
 | `CanGoBack`, `CanGoForward` | Navigation history state. |
 | `IsDevToolsEnabled`, `IsContextMenuEnabled`, `IsStatusBarEnabled`, `IsZoomControlEnabled` | Capability-backed runtime toggles. |
 | `ZoomFactor`, `HeaderString`, `UserAgentString` | Backend behavior configuration. |
-| `RenderMode`, `RenderFramesPerSecond` | Render strategy and capture rate for the bitmap frame pump. |
-| `CompositedFrameRateLimit` | Optional presentation rate limit for the Windows Composited GPU presenter. |
+| `RenderMode`, `RenderFramesPerSecond` | Render strategy (`Embedded` or `Composited`) and capture rate for the bitmap frame pump (not used by the Windows GPU `Composited` presenter). |
+| `CompositedFrameRateLimit` | Optional presentation rate limit for the Windows `Composited` GPU presenter (`null` by default for uncapped native display refresh rate; set a positive integer such as `30` to cap updates). |
 | `IsUsingSyntheticFrameSource`, `RenderDiagnosticsMessage`, `RenderStatistics` | Composition diagnostics and capture statistics. |
 | `MacOsCompositedPassthroughOverride` | Manual passthrough override for macOS composited mode. |
 

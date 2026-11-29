@@ -53,6 +53,7 @@ internal sealed class WebViewGpuBenchmark(
     private WindowsNativeWebViewBackend? _backend;
     private D3D11CaptureDevice? _d3d;
     private WindowsCompositedCapture? _capture;
+    private WindowsAngleCompositedCapture? _angleCapture;
     private CompositionDrawingSurface? _surface;
     private CompositionSurfaceVisual? _visual;
     private DispatcherTimer? _reportTimer;
@@ -78,14 +79,6 @@ internal sealed class WebViewGpuBenchmark(
             D3D11CaptureDevice.TryGetSupportedHandleType(interop) is null)
             throw new NotSupportedException("Avalonia's current renderer does not expose D3D11 texture interop.");
 
-        _d3d = new D3D11CaptureDevice(luid);
-        _surface = compositor.CreateDrawingSurface();
-        _visual = compositor.CreateSurfaceVisual();
-        _visual.Surface = _surface;
-        ResizeVisual();
-        ElementComposition.SetElementChildVisual(viewport, _visual);
-        viewport.SizeChanged += OnViewportSizeChanged;
-
         if (DispatcherQueue.GetForCurrentThread() is null)
             _dispatcherQueueController = CreateCurrentThreadDispatcherQueue();
         _windowsCompositor = new WindowsCompositor();
@@ -103,13 +96,42 @@ internal sealed class WebViewGpuBenchmark(
         var navigation = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         webView.NavigationCompleted += OnNavigationCompleted;
         var browser = webView.Environment.BrowserVersionString;
-        report($"WebView2 {browser} on D3D11 adapter {Convert.ToHexString(luid)}, {settings.Width}×{settings.Height} capture.");
         try
         {
             webView.NavigateToString(Page);
-            _capture = new WindowsCompositedCapture(new PixelSize(settings.Width, settings.Height), _surface, _d3d, _statistics,
-                message => Fail(new InvalidOperationException(message)), () => _firstFrame.TrySetResult());
-            await _capture.StartAsync(_captureVisual, interop, cancellationToken);
+            var pixelSize = new PixelSize(settings.Width, settings.Height);
+            if (!settings.UseInteropFallback)
+            {
+                _angleCapture = await WindowsAngleCompositedCapture.TryCreateAndStartAsync(
+                    compositor,
+                    viewport,
+                    pixelSize,
+                    _captureVisual,
+                    _statistics,
+                    message => Fail(new InvalidOperationException(message)),
+                    cancellationToken,
+                    framePresented: () => _firstFrame.TrySetResult());
+            }
+
+            if (_angleCapture is not null)
+            {
+                viewport.SizeChanged += OnViewportSizeChanged;
+                report($"WebView2 {browser} on ANGLE/Skia zero-copy (adapter {Convert.ToHexString(luid)}), {settings.Width}×{settings.Height} capture.");
+            }
+            else
+            {
+                _d3d = new D3D11CaptureDevice(luid);
+                _surface = compositor.CreateDrawingSurface();
+                _visual = compositor.CreateSurfaceVisual();
+                _visual.Surface = _surface;
+                ResizeVisual();
+                ElementComposition.SetElementChildVisual(viewport, _visual);
+                viewport.SizeChanged += OnViewportSizeChanged;
+                report($"WebView2 {browser} on D3D11 shared-handle interop (adapter {Convert.ToHexString(luid)}), {settings.Width}×{settings.Height} capture.");
+                _capture = new WindowsCompositedCapture(pixelSize, _surface, _d3d, _statistics,
+                    message => Fail(new InvalidOperationException(message)), () => _firstFrame.TrySetResult());
+                await _capture.StartAsync(_captureVisual, interop, cancellationToken);
+            }
             await navigation.Task.WaitAsync(TimeSpan.FromSeconds(15), cancellationToken);
         }
         finally
@@ -139,7 +161,13 @@ internal sealed class WebViewGpuBenchmark(
 
     private void OnViewportSizeChanged(object? sender, SizeChangedEventArgs args) => ResizeVisual();
 
-    private void ResizeVisual() => _visual!.Size = new Avalonia.Vector(viewport.Bounds.Width, viewport.Bounds.Height);
+    private void ResizeVisual()
+    {
+        var size = new Avalonia.Vector(viewport.Bounds.Width, viewport.Bounds.Height);
+        if (_visual is not null)
+            _visual.Size = size;
+        _angleCapture?.SetVisualSize(size);
+    }
 
     private void Fail(Exception error)
     {
@@ -181,6 +209,8 @@ internal sealed class WebViewGpuBenchmark(
         viewport.SizeChanged -= OnViewportSizeChanged;
         try
         {
+            if (_angleCapture is not null)
+                await _angleCapture.DisposeAsync();
             if (_capture is not null)
                 await _capture.DisposeAsync();
         }

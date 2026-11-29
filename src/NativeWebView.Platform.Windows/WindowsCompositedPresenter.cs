@@ -40,6 +40,7 @@ internal sealed class WindowsCompositedPresenter : INativeWebViewCompositedPrese
     private CompositionDrawingSurface? _surface;
     private CompositionSurfaceVisual? _surfaceVisual;
     private WindowsCompositedCapture? _capture;
+    private WindowsAngleCompositedCapture? _angleCapture;
     private WindowsVisual? _browserVisual;
     private CoreWebView2CompositionController? _controller;
     private nint _cursorWindow;
@@ -49,6 +50,7 @@ internal sealed class WindowsCompositedPresenter : INativeWebViewCompositedPrese
     private DispatcherTimer? _resizeTimer;
     private IDisposable? _idleDeviceRelease;
     private (PixelSize Size, double Scale)? _pendingResize;
+    private bool _angleZeroCopyUnavailable;
     private bool _updatePending;
     private bool _updateRunning;
     private bool _positionUpdatePending;
@@ -91,6 +93,7 @@ internal sealed class WindowsCompositedPresenter : INativeWebViewCompositedPrese
     {
         SetBrowserController(null);
         _browserVisual = null;
+        _angleCapture?.Stop();
         _capture?.Stop();
         Update();
     }
@@ -171,6 +174,7 @@ internal sealed class WindowsCompositedPresenter : INativeWebViewCompositedPrese
         if (_interop is null || _interop.IsLost)
         {
             _interop = null;
+            _angleZeroCopyUnavailable = false;
             await ReleaseCaptureAsync(keepRendererResources: false);
             if (!_disposed)
                 await ProbeAsync();
@@ -221,9 +225,48 @@ internal sealed class WindowsCompositedPresenter : INativeWebViewCompositedPrese
 
         (size, scale) = GetRequestedViewport();
         var needsResize = size != _browserSize || scale != _browserScale;
+        var logicalSize = new Vector(_owner.Bounds.Width, _owner.Bounds.Height);
         if (_surfaceVisual is not null)
-            _surfaceVisual.Size = new Vector(_owner.Bounds.Width, _owner.Bounds.Height);
-        if (_capture is not null)
+            _surfaceVisual.Size = logicalSize;
+        if (_angleCapture is not null)
+        {
+            if (_angleZeroCopyUnavailable)
+            {
+                await ReleaseCaptureAsync(keepRendererResources: false);
+                if (!CanPresent() || _backend.IsBrowserRecovering)
+                    return;
+                (size, scale) = GetRequestedViewport();
+            }
+            else
+            {
+                _angleCapture.SetVisualSize(logicalSize);
+                _angleCapture.SetFrameRateLimit(_owner.CompositedFrameRateLimit);
+                if (!needsResize)
+                {
+                    ResetResize();
+                    return;
+                }
+                if (WaitForResize(size, scale))
+                    return;
+
+                ResetResize();
+                var pixelSizeChanged = size != _browserSize;
+                if (pixelSizeChanged || scale != _browserScale)
+                {
+                    _backend.ResizeComposition(this, new System.Drawing.Size(size.Width, size.Height), scale);
+                    _browserSize = size;
+                    _browserScale = scale;
+                }
+                if (!pixelSizeChanged || await _angleCapture.ResizeAsync(size, _lifetime.Token))
+                    return;
+
+                await ReleaseCaptureAsync(keepRendererResources: false);
+                if (!CanPresent() || _backend.IsBrowserRecovering)
+                    return;
+                (size, scale) = GetRequestedViewport();
+            }
+        }
+        else if (_capture is not null)
         {
             _capture.SetFrameRateLimit(_owner.CompositedFrameRateLimit);
             if (!needsResize)
@@ -344,6 +387,31 @@ internal sealed class WindowsCompositedPresenter : INativeWebViewCompositedPrese
     private async Task StartCaptureAsync(PixelSize size)
     {
         StopIdleDeviceRelease();
+
+        // Prefer the zero-copy ANGLE/Skia fast path when Avalonia renders via ANGLE D3D11 + Skia OpenGL.
+        if (!_angleZeroCopyUnavailable && _surface is null && ElementComposition.GetElementVisual(_owner) is { } elementVisual)
+        {
+            var angleCapture = await WindowsAngleCompositedCapture.TryCreateAndStartAsync(
+                elementVisual.Compositor,
+                _owner,
+                size,
+                _browserVisual!,
+                _owner.RenderStatisticsTracker,
+                OnAngleCaptureFailure,
+                _lifetime.Token,
+                _owner.CompositedFrameRateLimit);
+            if (angleCapture is not null)
+            {
+                _angleCapture = angleCapture;
+                if (_controller is not null)
+                    _backend.SetCompositionVisibility(this, CanPresent());
+                return;
+            }
+            _angleZeroCopyUnavailable = true;
+            if (_disposed || _backend.IsBrowserRecovering || !CanPresent())
+                return;
+        }
+
         if (_surface is null)
         {
             var compositor = ElementComposition.GetElementVisual(_owner)!.Compositor;
@@ -361,6 +429,22 @@ internal sealed class WindowsCompositedPresenter : INativeWebViewCompositedPrese
         await _capture.StartAsync(_browserVisual!, interop, _lifetime.Token);
         if (_controller is not null)
             _backend.SetCompositionVisibility(this, CanPresent());
+    }
+
+    private void OnAngleCaptureFailure(string message)
+    {
+        if (_disposed)
+            return;
+
+        if (!_angleZeroCopyUnavailable && _interop is { IsLost: false })
+        {
+            _angleZeroCopyUnavailable = true;
+            _angleCapture?.Stop();
+            Update();
+            return;
+        }
+
+        Fail(message);
     }
 
     private void Fail(string message)
@@ -390,10 +474,26 @@ internal sealed class WindowsCompositedPresenter : INativeWebViewCompositedPrese
 
     private async Task ReleaseCaptureAsync(bool keepRendererResources, bool keepIdleDevice = false)
     {
+        var angleCapture = _angleCapture;
+        _angleCapture = null;
         var capture = _capture;
         _capture = null;
         try
         {
+            if (angleCapture is not null)
+            {
+                try
+                {
+                    var expectRender = !_disposed && _owner.IsEffectivelyVisible && HasVisibleOpacity() &&
+                        _topLevel is not Window { WindowState: WindowState.Minimized };
+                    await angleCapture.DisposeAsync(expectRender);
+                }
+                finally
+                {
+                    if (ElementComposition.GetElementChildVisual(_owner) == angleCapture.Visual)
+                        ElementComposition.SetElementChildVisual(_owner, null);
+                }
+            }
             if (capture is not null)
                 await capture.DisposeAsync();
         }

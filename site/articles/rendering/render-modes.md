@@ -26,7 +26,7 @@ Trade-off:
 
 | Platform | Composited transport |
 | --- | --- |
-| Windows | `SharedGpuTexture` in a Windows-targeted build on Windows 10 version 2004 or later. See [Windows Composited rendering](../platforms/windows.md#composited-rendering) for the target framework, runtime requirements, and what happens when switching modes. |
+| Windows | `SharedGpuTexture` in a Windows-targeted build on Windows 10 version 2004 or later. Automatically uses a zero-copy ANGLE/Skia path when hardware ANGLE D3D11 + Skia OpenGL is active and falls back automatically to Avalonia `ICompositionGpuInterop` shared D3D11 textures (`CompositedFrameRateLimit` defaults to `null` for uncapped native refresh rate). See [Windows Composited rendering](../platforms/windows.md#composited-rendering) for target framework, runtime requirements, and mode-switching details. |
 | macOS | `CpuBitmap` from the native WKWebView host. The native view remains attached for browser input. |
 | Linux, Android, iOS, Browser | Embedded hosting. |
 
