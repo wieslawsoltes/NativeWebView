@@ -12,13 +12,13 @@
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:site" content="@wieslawsoltes">
 <meta name="twitter:title" content="Render Modes | NativeWebView">
-<meta name="twitter:description" content="Render Modes NativeWebView supports three rendering strategies. The correct choice depends on whether you need maximum browser fidelity, composition with Avalonia overlays, frame capture, or reduced airspace issues. Embedded Embedded hosts the native child view directly. Use it when you need: the most native input and media behavior, lowest translation overhead, platform-default browser composition. Trade-off: native airspace rules apply, so Avalonia content may not overlap the browser surface predictably....">
+<meta name="twitter:description" content="Render Modes Choose Embedded for native hosting or Composited when the browser needs to share Avalonia's visual tree. Embedded Embedded hosts the native child view directly. Use it when you need: the most native input and media behavior, lowest translation overhead, platform-default browser composition. Trade-off: native airspace rules apply, so Avalonia content may not overlap the browser surface predictably. Composited Composited draws live browser content inside Avalonia so that sibling...">
 <meta name="twitter:image" content="https://wieslawsoltes.github.io/NativeWebView/images/logo.svg">
 <meta name="twitter:image:alt" content="Render Modes | NativeWebView">
 <meta property="og:title" content="Render Modes | NativeWebView">
 <meta property="og:type" content="article">
 <meta property="og:url" content="https://wieslawsoltes.github.io/NativeWebView">
-<meta property="og:description" content="Render Modes NativeWebView supports three rendering strategies. The correct choice depends on whether you need maximum browser fidelity, composition with Avalonia overlays, frame capture, or reduced airspace issues. Embedded Embedded hosts the native child view directly. Use it when you need: the most native input and media behavior, lowest translation overhead, platform-default browser composition. Trade-off: native airspace rules apply, so Avalonia content may not overlap the browser surface predictably....">
+<meta property="og:description" content="Render Modes Choose Embedded for native hosting or Composited when the browser needs to share Avalonia's visual tree. Embedded Embedded hosts the native child view directly. Use it when you need: the most native input and media behavior, lowest translation overhead, platform-default browser composition. Trade-off: native airspace rules apply, so Avalonia content may not overlap the browser surface predictably. Composited Composited draws live browser content inside Avalonia so that sibling...">
 <meta property="og:image" content="https://wieslawsoltes.github.io/NativeWebView/images/logo.svg">
 <meta property="og:image:alt" content="Render Modes | NativeWebView">
   </head>
@@ -156,7 +156,7 @@
         </div>
 <!-- lunet:summarize -->
 <h1 id="render-modes">Render Modes</h1>
-<p>NativeWebView supports three rendering strategies. The correct choice depends on whether you need maximum browser fidelity, composition with Avalonia overlays, frame capture, or reduced airspace issues.</p>
+<p>Choose <code>Embedded</code> for native hosting or <code>Composited</code> when the browser needs to share Avalonia's visual tree.</p>
 <h2 id="embedded">Embedded</h2>
 <p><code>Embedded</code> hosts the native child view directly.</p>
 <p>Use it when you need:</p>
@@ -169,51 +169,56 @@
 <ul>
 <li>native airspace rules apply, so Avalonia content may not overlap the browser surface predictably.</li>
 </ul>
-<h2 id="gpu-surface">GPU Surface</h2>
-<p><code>GpuSurface</code> captures frames from the backend and uploads them into an Avalonia-managed GPU surface.</p>
-<p>Use it when you need:</p>
-<ul>
-<li>composited hosting inside Avalonia,</li>
-<li>reduced airspace artifacts,</li>
-<li>frame capture while staying close to GPU-backed presentation.</li>
-</ul>
-<p>Trade-off:</p>
-<ul>
-<li>fidelity depends on platform capture support,</li>
-<li>some hardware-accelerated media paths may require native passthrough behavior instead of captured composition.</li>
-</ul>
-<h2 id="offscreen">Offscreen</h2>
-<p><code>Offscreen</code> captures the browser surface for full managed composition by Avalonia.</p>
-<p>Use it when you need:</p>
-<ul>
-<li>overlay content above the browser,</li>
-<li>fully managed layout and capture flows,</li>
-<li>render-frame export and diagnostics.</li>
-</ul>
-<p>Trade-off:</p>
-<ul>
-<li>the backend must provide a working frame source,</li>
-<li>input and media behavior are more sensitive to platform implementation details than in <code>Embedded</code> mode.</li>
-</ul>
+<h2 id="composited">Composited</h2>
+<p><code>Composited</code> draws live browser content inside Avalonia so that sibling controls can appear above it. <code>FrameTransport</code> reports the active transport as <code>CpuBitmap</code>, <code>SharedGpuTexture</code>, or <code>None</code>.</p>
+<table class="table">
+<thead>
+<tr>
+<th>Platform</th>
+<th>Composited transport</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Windows</td>
+<td><code>SharedGpuTexture</code> in a Windows-targeted build on Windows 10 version 2004 or later. Automatically uses a zero-copy ANGLE/Skia path when hardware ANGLE D3D11 + Skia OpenGL is active and falls back automatically to Avalonia <code>ICompositionGpuInterop</code> shared D3D11 textures (<code>CompositedFrameRateLimit</code> defaults to <code>null</code> for uncapped native refresh rate). See <a href="/NativeWebView/articles/platforms/windows#composited-rendering">Windows Composited rendering</a> for target framework, runtime requirements, and mode-switching details.</td>
+</tr>
+<tr>
+<td>macOS</td>
+<td><code>CpuBitmap</code> from the native WKWebView host. The native view remains attached for browser input.</td>
+</tr>
+<tr>
+<td>Linux, Android, iOS, Browser</td>
+<td>Embedded hosting.</td>
+</tr>
+</tbody>
+</table>
+<p><code>GpuSurface</code> and <code>Offscreen</code> retain their original enum values for source and serialized data compatibility. New code can use <code>Composited</code> and check the matching <code>CompositedRendering</code> capability.</p>
 <h2 id="capability-checks">Capability Checks</h2>
-<p>Always check support before switching:</p>
-<pre><code class="language-csharp">if (!WebViewControl.SupportsRenderMode(NativeWebViewRenderMode.Offscreen))
+<p>Check <code>SupportsRenderMode</code> before switching. Windows resolves compositor support after attachment to the window.</p>
+<pre><code class="language-csharp">if (WebViewControl.SupportsRenderMode(NativeWebViewRenderMode.Composited))
 {
-    WebViewControl.RenderMode = NativeWebViewRenderMode.Embedded;
+    WebViewControl.RenderMode = NativeWebViewRenderMode.Composited;
 }
 </code></pre>
 <h2 id="frame-capture-apis">Frame Capture APIs</h2>
-<p>Composited modes expose:</p>
+<p>Backends with <code>RenderFrameCapture</code> expose CPU frame export through:</p>
 <ul>
 <li><code>CaptureRenderFrameAsync</code></li>
 <li><code>SaveRenderFrameAsync</code></li>
 <li><code>SaveRenderFrameWithMetadataAsync</code></li>
-<li><code>RenderStatistics</code></li>
-<li><code>ResetRenderStatistics</code></li>
 </ul>
+<p><code>RenderStatistics</code> and <code>ResetRenderStatistics</code> are available for both composited transports. Windows GPU diagnostics expose four counters.</p>
+<ul>
+<li><code>CompositedCaptureNotificationCount</code> counts Windows Graphics Capture frame-arrival notifications.</li>
+<li><code>CompositedDroppedFrameCount</code> counts frames the presenter dequeues and discards outside the software rate limit. Drops within Windows Graphics Capture require separate tracing.</li>
+<li><code>CompositedThrottledFrameCount</code> counts frames the presenter replaces with newer frames while applying the software rate limit.</li>
+<li><code>CompositedSurfaceUpdateCount</code> counts completed updates to the Avalonia surface.</li>
+</ul>
+<p>One-shot PNG snapshots use the separate <code>EmbeddedSnapshotCapture</code> capability.</p>
+<p>See the <a href="/NativeWebView/articles/getting-started/sample-feature-explorer">desktop sample</a> to switch modes while testing a video and an Avalonia overlay.</p>
 <h2 id="macos-composited-passthrough">macOS Composited Passthrough</h2>
-<p>The control exposes <code>SetCompositedPassthroughOverride(bool?)</code> for macOS-specific composited passthrough decisions in cases where video playback or overlay behavior requires manual override.</p>
-<p>Use this only when the default host detection does not match your scenario.</p>
+<p>The macOS host can show the native view through <code>SetCompositedPassthroughOverride(true)</code> when video fidelity takes priority. The native view can cover Avalonia overlays while passthrough is active. The <code>Composited</code> mode defaults to bitmap composition.</p>
 <h2 id="diagnostics-signals">Diagnostics Signals</h2>
 <p>Inspect these values when capture paths are not behaving as expected:</p>
 <ul>

@@ -167,7 +167,7 @@
 <li>Favicon change notifications and favicon byte retrieval where supported, including raw SVG assets through the <code>Original</code> format.</li>
 <li>Download queue access where supported.</li>
 <li>Native handle interop.</li>
-<li>Airspace-mitigation render modes: <code>Embedded</code>, <code>GpuSurface</code>, and <code>Offscreen</code>.</li>
+<li>Rendering modes include <code>Embedded</code> and, where supported, <code>Composited</code> for Avalonia overlays.</li>
 </ul>
 <h2 id="key-properties">Key Properties</h2>
 <table class="table">
@@ -204,7 +204,11 @@
 </tr>
 <tr>
 <td><code>RenderMode</code>, <code>RenderFramesPerSecond</code></td>
-<td>Render strategy and frame pump rate for composited modes.</td>
+<td>Render strategy (<code>Embedded</code> or <code>Composited</code>) and capture rate for the bitmap frame pump (not used by the Windows GPU <code>Composited</code> presenter).</td>
+</tr>
+<tr>
+<td><code>CompositedFrameRateLimit</code></td>
+<td>Optional presentation rate limit for the Windows <code>Composited</code> GPU presenter (<code>null</code> by default for uncapped native display refresh rate; set a positive integer such as <code>30</code> to cap updates).</td>
 </tr>
 <tr>
 <td><code>IsUsingSyntheticFrameSource</code>, <code>RenderDiagnosticsMessage</code>, <code>RenderStatistics</code></td>

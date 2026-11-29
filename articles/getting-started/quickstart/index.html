@@ -191,16 +191,14 @@ if (!NativeWebViewRuntime.Factory.TryCreateNativeWebViewBackend(
 }
 
 await WebViewControl.InitializeAsync();
-WebViewControl.RenderMode = NativeWebViewRenderMode.GpuSurface;
-WebViewControl.RenderFramesPerSecond = 30;
-
-if (!WebViewControl.SupportsRenderMode(WebViewControl.RenderMode))
+if (WebViewControl.SupportsRenderMode(NativeWebViewRenderMode.Composited))
 {
-    WebViewControl.RenderMode = NativeWebViewRenderMode.Embedded;
+    WebViewControl.RenderMode = NativeWebViewRenderMode.Composited;
 }
 
 WebViewControl.Navigate(&quot;https://example.com&quot;);
 </code></pre>
+<p>On Windows, check composited support after the control is attached and Avalonia has initialized the window renderer. See <a href="/NativeWebView/articles/rendering/render-modes">Render Modes</a> for the supported targets.</p>
 <p>If you host multiple views and need isolated browser state, assign per-instance defaults before initialization:</p>
 <pre><code class="language-csharp">WebViewControl.InstanceConfiguration.EnvironmentOptions.UserDataFolder = &quot;./artifacts/view-a/user-data&quot;;
 WebViewControl.InstanceConfiguration.EnvironmentOptions.CacheFolder = &quot;./artifacts/view-a/cache&quot;;
@@ -214,8 +212,9 @@ WebViewControl.InstanceConfiguration.ControllerOptions.ProfileName = &quot;view-
 <pre><code class="language-csharp">var diagnostics = NativeWebViewRuntime.GetCurrentPlatformDiagnostics();
 NativeWebViewDiagnosticsValidator.EnsureReady(diagnostics);
 </code></pre>
-<h2 id="4-capture-a-rendered-frame-when-using-composited-modes">4. Capture a Rendered Frame When Using Composited Modes</h2>
-<pre><code class="language-csharp">if (WebViewControl.RenderMode != NativeWebViewRenderMode.Embedded)
+<h2 id="4-export-a-composited-frame">4. Export a Composited Frame</h2>
+<pre><code class="language-csharp">if (WebViewControl.RenderMode == NativeWebViewRenderMode.Composited &amp;&amp;
+    WebViewControl.Features.Supports(NativeWebViewFeature.RenderFrameCapture))
 {
     var frame = await WebViewControl.CaptureRenderFrameAsync();
     Console.WriteLine($&quot;Frame: id={frame?.FrameId}, origin={frame?.Origin}, mode={frame?.RenderMode}&quot;);
@@ -278,9 +277,7 @@ webView.Navigate(&quot;https://example.com&quot;);
   --fingerprint-baseline ci/baselines/diagnostics-fingerprint-baseline.txt
 </code></pre>
 <h2 id="7-sample-app">7. Sample App</h2>
-<p>Run the desktop feature explorer:</p>
-<pre><code class="language-bash">dotnet run --project samples/NativeWebView.Sample.Desktop/NativeWebView.Sample.Desktop.csproj -c Debug
-</code></pre>
+<p>Run the <a href="/NativeWebView/articles/getting-started/sample-feature-explorer">desktop feature explorer</a> with the target for your operating system.</p>
 <h2 id="next">Next</h2>
 <ul>
 <li>Read <a href="/NativeWebView/articles/controls/nativewebview">NativeWebView</a> for the full control surface.</li>

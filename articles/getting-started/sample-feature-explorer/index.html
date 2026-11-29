@@ -12,13 +12,13 @@
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:site" content="@wieslawsoltes">
 <meta name="twitter:title" content="Sample Feature Explorer | NativeWebView">
-<meta name="twitter:description" content="Sample Feature Explorer The desktop sample demonstrates the full surface area of the library in an Avalonia application. Desktop Feature Explorer Run the desktop sample: dotnet run --project samples/NativeWebView.Sample.Desktop/NativeWebView.Sample.Desktop.csproj -c Debug The sample exercises: NativeWebView navigation, messaging, printing, state, and native handles. Render mode switching between Embedded, GpuSurface, and Offscreen. Managed overlay testing for airspace verification. NativeWebDialog actions on the desktop runtime backends: Windows, macOS, and Linux....">
+<meta name="twitter:description" content="Sample Feature Explorer The desktop sample demonstrates the full surface area of the library in an Avalonia application. Desktop Feature Explorer Run the desktop sample on Windows: dotnet run --project samples/NativeWebView.Sample.Desktop -c Release -f net11.0-windows10.0.19041.0 Run it on macOS or Linux: dotnet run --project samples/NativeWebView.Sample.Desktop -c Release -f net11.0 Open WebView Actions (the three-dot button) and choose...">
 <meta name="twitter:image" content="https://wieslawsoltes.github.io/NativeWebView/images/logo.svg">
 <meta name="twitter:image:alt" content="Sample Feature Explorer | NativeWebView">
 <meta property="og:title" content="Sample Feature Explorer | NativeWebView">
 <meta property="og:type" content="article">
 <meta property="og:url" content="https://wieslawsoltes.github.io/NativeWebView">
-<meta property="og:description" content="Sample Feature Explorer The desktop sample demonstrates the full surface area of the library in an Avalonia application. Desktop Feature Explorer Run the desktop sample: dotnet run --project samples/NativeWebView.Sample.Desktop/NativeWebView.Sample.Desktop.csproj -c Debug The sample exercises: NativeWebView navigation, messaging, printing, state, and native handles. Render mode switching between Embedded, GpuSurface, and Offscreen. Managed overlay testing for airspace verification. NativeWebDialog actions on the desktop runtime backends: Windows, macOS, and Linux....">
+<meta property="og:description" content="Sample Feature Explorer The desktop sample demonstrates the full surface area of the library in an Avalonia application. Desktop Feature Explorer Run the desktop sample on Windows: dotnet run --project samples/NativeWebView.Sample.Desktop -c Release -f net11.0-windows10.0.19041.0 Run it on macOS or Linux: dotnet run --project samples/NativeWebView.Sample.Desktop -c Release -f net11.0 Open WebView Actions (the three-dot button) and choose...">
 <meta property="og:image" content="https://wieslawsoltes.github.io/NativeWebView/images/logo.svg">
 <meta property="og:image:alt" content="Sample Feature Explorer | NativeWebView">
   </head>
@@ -158,13 +158,19 @@
 <h1 id="sample-feature-explorer">Sample Feature Explorer</h1>
 <p>The desktop sample demonstrates the full surface area of the library in an Avalonia application.</p>
 <h2 id="desktop-feature-explorer">Desktop Feature Explorer</h2>
-<p>Run the desktop sample:</p>
-<pre><code class="language-bash">dotnet run --project samples/NativeWebView.Sample.Desktop/NativeWebView.Sample.Desktop.csproj -c Debug
+<p>Run the desktop sample on Windows:</p>
+<pre><code class="language-bash">dotnet run --project samples/NativeWebView.Sample.Desktop -c Release -f net11.0-windows10.0.19041.0
 </code></pre>
+<p>Run it on macOS or Linux:</p>
+<pre><code class="language-powershell">dotnet run --project samples/NativeWebView.Sample.Desktop -c Release -f net11.0
+</code></pre>
+<p>Open <strong>WebView Actions</strong> (the three-dot button) and choose <strong>Use Composited Mode</strong>. Choose <strong>Toggle Avalonia Overlay</strong> to add a text box and button above the page. Open <strong>Local Video Test</strong> to try the mode with a generated video, or use <strong>Open YouTube</strong> or the address bar to load a video URL. Switch to <strong>Embedded Mode</strong> to compare. On Windows, switching reloads the current page.</p>
+<p>The strip beneath the browser shows the current mode, frame transport, and completed compositor updates per second. A static page can show zero updates, and a video's native frame rate can limit the update rate. On-screen FPS requires a separate measurement.</p>
+<p>In the Windows diagnostics, compare capture notifications, frames dropped by the presenter, and completed surface updates to see where frames are lost.</p>
 <p>The sample exercises:</p>
 <ul>
 <li><code>NativeWebView</code> navigation, messaging, printing, state, and native handles.</li>
-<li>Render mode switching between <code>Embedded</code>, <code>GpuSurface</code>, and <code>Offscreen</code>.</li>
+<li>Render mode switching between <code>Embedded</code> and <code>Composited</code> on supported configurations.</li>
 <li>Managed overlay testing for airspace verification.</li>
 <li><code>NativeWebDialog</code> actions on the desktop runtime backends: Windows, macOS, and Linux.</li>
 <li><code>WebAuthenticationBroker</code> flows on desktop, plus shared controller behavior used by the mobile and browser runtime paths.</li>
@@ -172,9 +178,10 @@
 </ul>
 <h2 id="deterministic-smoke-mode">Deterministic Smoke Mode</h2>
 <p>Run the smoke path used by CI:</p>
-<pre><code class="language-bash">dotnet run --project samples/NativeWebView.Sample.Desktop/NativeWebView.Sample.Desktop.csproj -c Debug -- --smoke
+<pre><code class="language-bash">./scripts/run-desktop-sample-smoke.sh --configuration Debug
 </code></pre>
-<p>This path validates backend contracts and capability coverage with a predictable command-line flow.</p>
+<p>This path validates backend contracts and capability coverage with a predictable command-line flow.
+On Windows, it runs without interactive dialogs by default. Set <code>NATIVEWEBVIEW_DESKTOP_RUNTIME_SMOKE=1</code> to opt into the interactive checks.</p>
 <h2 id="diagnostics-sample">Diagnostics Sample</h2>
 <p>Generate a readiness report from the diagnostics sample:</p>
 <pre><code class="language-bash">dotnet run --project samples/NativeWebView.Sample.Diagnostics/NativeWebView.Sample.Diagnostics.csproj -- \

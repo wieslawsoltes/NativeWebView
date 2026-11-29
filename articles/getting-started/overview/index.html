@@ -171,7 +171,7 @@
 <li>An Avalonia window hosting <code>NativeWebView</code>.</li>
 <li>Platform backend registration for the current runtime.</li>
 <li>Runtime readiness checks before first navigation.</li>
-<li>A working choice between <code>Embedded</code>, <code>GpuSurface</code>, and <code>Offscreen</code> render modes.</li>
+<li>A choice between <code>Embedded</code> and <code>Composited</code> rendering on supported backends.</li>
 <li>Clear handoff points to <code>NativeWebDialog</code> for desktop popup windows and <code>WebAuthenticationBroker</code> for auth callback flows.</li>
 </ul>
 <h2 id="recommended-learning-path">Recommended Learning Path</h2>
@@ -193,8 +193,7 @@
 <p>Choose the render mode next:</p>
 <ul>
 <li><code>Embedded</code>: best native fidelity and input behavior.</li>
-<li><code>GpuSurface</code>: composited capture path for reduced airspace issues while staying GPU-backed.</li>
-<li><code>Offscreen</code>: fully managed composition path for overlays, captures, and host-controlled layering.</li>
+<li><code>Composited</code> draws live browser content inside Avalonia for overlays and host-controlled layering.</li>
 </ul>
 <h2 id="operational-model">Operational Model</h2>
 <p>NativeWebView assumes startup validation is part of the application contract:</p>
