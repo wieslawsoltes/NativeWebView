@@ -258,7 +258,7 @@ public sealed class NativeWebViewDownloadManager : INativeWebViewDownloadManager
 {
     private readonly List<NativeWebViewDownloadItem> _items = [];
     private readonly object _gate = new();
-    private readonly Func<Uri, NativeWebViewDownloadRequestOptions?, CancellationToken, Task<INativeWebViewDownloadItem>>? _startDownload;
+    private Func<Uri, NativeWebViewDownloadRequestOptions?, CancellationToken, Task<INativeWebViewDownloadItem>>? _startDownload;
 
     public NativeWebViewDownloadManager(
         Func<Uri, NativeWebViewDownloadRequestOptions?, CancellationToken, Task<INativeWebViewDownloadItem>>? startDownload = null)
@@ -313,15 +313,20 @@ public sealed class NativeWebViewDownloadManager : INativeWebViewDownloadManager
         ArgumentNullException.ThrowIfNull(uri);
         cancellationToken.ThrowIfCancellationRequested();
 
-        return _startDownload is null
+        var startDownload = Volatile.Read(ref _startDownload);
+        return startDownload is null
             ? Task.FromResult<INativeWebViewDownloadItem>(
                 CreateFailedDownload(
                     uri,
                     options,
                     "Programmatic download start is not supported by this backend.",
                     "Unsupported"))
-            : _startDownload(uri, options, cancellationToken);
+            : startDownload(uri, options, cancellationToken);
     }
+
+    internal void CloseDownloadStarter() =>
+        Volatile.Write(ref _startDownload, static (_, _, _) =>
+            Task.FromException<INativeWebViewDownloadItem>(new ObjectDisposedException(nameof(NativeWebViewDownloadManager))));
 
     public async Task<NativeWebViewDownloadStartingEventArgs> PrepareDownloadAsync(
         Uri uri,
@@ -330,28 +335,42 @@ public sealed class NativeWebViewDownloadManager : INativeWebViewDownloadManager
         Guid? restartedFromId = null,
         CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
+        var args = CreateDownloadStarting(uri, options, nativeOperation, restartedFromId);
+        await PrepareDownloadAsync(args, cancellationToken).ConfigureAwait(false);
+        return args;
+    }
+
+    internal NativeWebViewDownloadStartingEventArgs CreateDownloadStarting(
+        Uri uri,
+        NativeWebViewDownloadRequestOptions? options,
+        NativeWebViewDownloadNativeOperation nativeOperation,
+        Guid? restartedFromId = null)
+    {
         ArgumentNullException.ThrowIfNull(uri);
         ArgumentNullException.ThrowIfNull(nativeOperation);
-        cancellationToken.ThrowIfCancellationRequested();
-
         var item = AddItem(uri, options, nativeOperation, restartedFromId);
         item.UpdateState(NativeWebViewDownloadState.WaitingForDestination, notify: false);
 
-        var args = new NativeWebViewDownloadStartingEventArgs(item)
+        return new NativeWebViewDownloadStartingEventArgs(item)
         {
             AllowOverwrite = options?.AllowOverwrite == true,
         };
+    }
 
+    internal async Task PrepareDownloadAsync(NativeWebViewDownloadStartingEventArgs args, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
         DownloadStarting?.Invoke(this, args);
         await args.WaitForDeferralsAsync(cancellationToken).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
 
+        var item = (NativeWebViewDownloadItem)args.Item;
         item.SetDestination(args.DestinationPath, args.AllowOverwrite);
         if (args.Cancel)
         {
             item.MarkCanceled("Download was canceled before it started.");
         }
-
-        return args;
     }
 
     public NativeWebViewDownloadItem AddStartedDownload(
@@ -530,6 +549,8 @@ public sealed class NativeWebViewDownloadManager : INativeWebViewDownloadManager
         {
             Update(state: state, notify: notify);
         }
+
+        internal void RefreshActionAvailability() => Update();
 
         public void MarkPaused() => Update(state: NativeWebViewDownloadState.Paused);
 

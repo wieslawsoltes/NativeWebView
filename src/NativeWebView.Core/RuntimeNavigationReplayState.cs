@@ -8,7 +8,7 @@ internal sealed class RuntimeNavigationReplayState
     private int _requestVersion;
     private bool _hasOutstandingRequest;
     private long _nextNavigationSequence;
-    private long _latestPromotedNavigationSequence;
+    private long _settledNavigationSequence;
 
     public Uri? ReplayUri
     {
@@ -92,6 +92,23 @@ internal sealed class RuntimeNavigationReplayState
             return CompleteNavigationCore(navigationId, reachedUri);
     }
 
+    public bool TryUpdateCommitted(ulong navigationId, Uri reachedUri)
+    {
+        lock (_gate)
+        {
+            if (!_runtimeNavigations.TryGetValue(navigationId, out var navigation) ||
+                navigation.Sequence <= _settledNavigationSequence ||
+                (_hasOutstandingRequest && navigation.RequestVersion != _requestVersion))
+                return false;
+
+            _hasOutstandingRequest = false;
+            // Retire earlier navigations and let this document's own completion update the URL.
+            _settledNavigationSequence = navigation.Sequence - 1;
+            _replayUri = reachedUri;
+            return true;
+        }
+    }
+
     public bool CompleteNavigation(Uri? startedUri, ulong fallbackNavigationId, Uri? reachedUri)
     {
         lock (_gate)
@@ -134,6 +151,38 @@ internal sealed class RuntimeNavigationReplayState
         }
     }
 
+    public bool TryUpdateSameDocumentReached(Uri reachedUri, out bool completedRequest)
+    {
+        lock (_gate)
+        {
+            completedRequest = _hasOutstandingRequest && AreSameUri(_replayUri, reachedUri);
+            if (_hasOutstandingRequest && !completedRequest)
+                return false;
+
+            if (completedRequest)
+                SettleSameDocumentRequest();
+
+            _replayUri = reachedUri;
+            return true;
+        }
+    }
+
+    public void SettleSameDocumentRequestIfCurrent(RuntimeNavigationRequest request)
+    {
+        lock (_gate)
+        {
+            if (_hasOutstandingRequest && request.Version == _requestVersion)
+                SettleSameDocumentRequest();
+        }
+    }
+
+    private void SettleSameDocumentRequest()
+    {
+        // Same-document navigation has no new ID. Earlier completions cannot replace it.
+        _hasOutstandingRequest = false;
+        _settledNavigationSequence = _nextNavigationSequence;
+    }
+
     public void RuntimeDestroyed()
     {
         lock (_gate)
@@ -153,12 +202,12 @@ internal sealed class RuntimeNavigationReplayState
 
         if (isTracked)
         {
-            if (trackedNavigation.Sequence <= _latestPromotedNavigationSequence)
+            if (trackedNavigation.Sequence <= _settledNavigationSequence)
                 return false;
 
-            _latestPromotedNavigationSequence = trackedNavigation.Sequence;
+            _settledNavigationSequence = trackedNavigation.Sequence;
         }
-        else if (_latestPromotedNavigationSequence != 0)
+        else if (_settledNavigationSequence != 0)
         {
             return false;
         }

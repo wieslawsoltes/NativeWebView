@@ -4,7 +4,7 @@ title: "Render Modes"
 
 # Render Modes
 
-NativeWebView supports three rendering strategies. The correct choice depends on whether you need maximum browser fidelity, composition with Avalonia overlays, frame capture, or reduced airspace issues.
+Choose `Embedded` for native hosting or `Composited` when the browser needs to share Avalonia's visual tree.
 
 ## Embedded
 
@@ -20,62 +20,51 @@ Trade-off:
 
 - native airspace rules apply, so Avalonia content may not overlap the browser surface predictably.
 
-## GPU Surface
+## Composited
 
-`GpuSurface` captures frames from the backend and uploads them into an Avalonia-managed GPU surface.
+`Composited` draws live browser content inside Avalonia so that sibling controls can appear above it. `FrameTransport` reports the active transport as `CpuBitmap`, `SharedGpuTexture`, or `None`.
 
-Use it when you need:
+| Platform | Composited transport |
+| --- | --- |
+| Windows | `SharedGpuTexture` in a Windows-targeted build on Windows 10 version 2004 or later. Automatically uses a zero-copy ANGLE/Skia path when hardware ANGLE D3D11 + Skia OpenGL is active and falls back automatically to Avalonia `ICompositionGpuInterop` shared D3D11 textures (`CompositedFrameRateLimit` defaults to `null` for uncapped native refresh rate). See [Windows Composited rendering](../platforms/windows.md#composited-rendering) for target framework, runtime requirements, and mode-switching details. |
+| macOS | `CpuBitmap` from the native WKWebView host. The native view remains attached for browser input. |
+| Linux, Android, iOS, Browser | Embedded hosting. |
 
-- composited hosting inside Avalonia,
-- reduced airspace artifacts,
-- frame capture while staying close to GPU-backed presentation.
-
-Trade-off:
-
-- fidelity depends on platform capture support,
-- some hardware-accelerated media paths may require native passthrough behavior instead of captured composition.
-
-## Offscreen
-
-`Offscreen` captures the browser surface for full managed composition by Avalonia.
-
-Use it when you need:
-
-- overlay content above the browser,
-- fully managed layout and capture flows,
-- render-frame export and diagnostics.
-
-Trade-off:
-
-- the backend must provide a working frame source,
-- input and media behavior are more sensitive to platform implementation details than in `Embedded` mode.
+`GpuSurface` and `Offscreen` retain their original enum values for source and serialized data compatibility. New code can use `Composited` and check the matching `CompositedRendering` capability.
 
 ## Capability Checks
 
-Always check support before switching:
+Check `SupportsRenderMode` before switching. Windows resolves compositor support after attachment to the window.
 
 ```csharp
-if (!WebViewControl.SupportsRenderMode(NativeWebViewRenderMode.Offscreen))
+if (WebViewControl.SupportsRenderMode(NativeWebViewRenderMode.Composited))
 {
-    WebViewControl.RenderMode = NativeWebViewRenderMode.Embedded;
+    WebViewControl.RenderMode = NativeWebViewRenderMode.Composited;
 }
 ```
 
 ## Frame Capture APIs
 
-Composited modes expose:
+Backends with `RenderFrameCapture` expose CPU frame export through:
 
 - `CaptureRenderFrameAsync`
 - `SaveRenderFrameAsync`
 - `SaveRenderFrameWithMetadataAsync`
-- `RenderStatistics`
-- `ResetRenderStatistics`
+
+`RenderStatistics` and `ResetRenderStatistics` are available for both composited transports. Windows GPU diagnostics expose four counters.
+
+- `CompositedCaptureNotificationCount` counts Windows Graphics Capture frame-arrival notifications.
+- `CompositedDroppedFrameCount` counts frames the presenter dequeues and discards outside the software rate limit. Drops within Windows Graphics Capture require separate tracing.
+- `CompositedThrottledFrameCount` counts frames the presenter replaces with newer frames while applying the software rate limit.
+- `CompositedSurfaceUpdateCount` counts completed updates to the Avalonia surface.
+
+One-shot PNG snapshots use the separate `EmbeddedSnapshotCapture` capability.
+
+See the [desktop sample](../getting-started/sample-feature-explorer.md) to switch modes while testing a video and an Avalonia overlay.
 
 ## macOS Composited Passthrough
 
-The control exposes `SetCompositedPassthroughOverride(bool?)` for macOS-specific composited passthrough decisions in cases where video playback or overlay behavior requires manual override.
-
-Use this only when the default host detection does not match your scenario.
+The macOS host can show the native view through `SetCompositedPassthroughOverride(true)` when video fidelity takes priority. The native view can cover Avalonia overlays while passthrough is active. The `Composited` mode defaults to bitmap composition.
 
 ## Diagnostics Signals
 

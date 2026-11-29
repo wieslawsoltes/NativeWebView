@@ -7,6 +7,9 @@ internal static class WindowsPlatformFeatures
     public static readonly IWebViewPlatformFeatures Instance = new WebViewPlatformFeatures(
         NativeWebViewPlatform.Windows,
         NativeWebViewFeature.EmbeddedView |
+#if WINDOWS
+        (OperatingSystem.IsWindowsVersionAtLeast(10, 0, 19041) ? NativeWebViewFeature.CompositedRendering : NativeWebViewFeature.None) |
+#endif
         NativeWebViewFeature.NavigationCancellation |
         NativeWebViewFeature.Dialog |
         NativeWebViewFeature.AuthenticationBroker |
@@ -27,9 +30,6 @@ internal static class WindowsPlatformFeatures
         NativeWebViewFeature.WindowMoveResize |
         NativeWebViewFeature.ScriptExecution |
         NativeWebViewFeature.WebMessageChannel |
-        NativeWebViewFeature.GpuSurfaceRendering |
-        NativeWebViewFeature.OffscreenRendering |
-        NativeWebViewFeature.RenderFrameCapture |
         NativeWebViewFeature.ProxyConfiguration |
         NativeWebViewFeature.Favicon |
         NativeWebViewFeature.Downloads |

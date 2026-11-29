@@ -16,10 +16,7 @@ internal static class IOSPlatformFeatures
         NativeWebViewFeature.CookieManager |
         NativeWebViewFeature.CommandManager |
         NativeWebViewFeature.ScriptExecution |
-        NativeWebViewFeature.WebMessageChannel |
-        NativeWebViewFeature.GpuSurfaceRendering |
-        NativeWebViewFeature.OffscreenRendering |
-        NativeWebViewFeature.RenderFrameCapture;
+        NativeWebViewFeature.WebMessageChannel;
 
     public static IWebViewPlatformFeatures Instance => new WebViewPlatformFeatures(
         NativeWebViewPlatform.IOS,

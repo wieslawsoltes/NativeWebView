@@ -453,6 +453,8 @@ public sealed class NativeWebViewController : IDisposable
         if (_backend is INativeWebViewContextMenuBackend contextMenuBackend)
             contextMenuBackend.ContextMenuCommandInvoked += OnContextMenuCommandInvoked;
         _backend.NavigationHistoryChanged += OnNavigationHistoryChanged;
+        if (_backend is INativeWebViewNavigationSourceBackend navigationSourceBackend)
+            navigationSourceBackend.NavigationSourceChanged += OnNavigationSourceChanged;
         AttachDownloadManagerEvents();
         _backend.CoreWebView2EnvironmentRequested += OnCoreWebView2EnvironmentRequested;
         _backend.CoreWebView2ControllerOptionsRequested += OnCoreWebView2ControllerOptionsRequested;
@@ -491,6 +493,8 @@ public sealed class NativeWebViewController : IDisposable
         if (_backend is INativeWebViewContextMenuBackend contextMenuBackend)
             contextMenuBackend.ContextMenuCommandInvoked -= OnContextMenuCommandInvoked;
         _backend.NavigationHistoryChanged -= OnNavigationHistoryChanged;
+        if (_backend is INativeWebViewNavigationSourceBackend navigationSourceBackend)
+            navigationSourceBackend.NavigationSourceChanged -= OnNavigationSourceChanged;
         DetachDownloadManagerEvents();
         _backend.CoreWebView2EnvironmentRequested -= OnCoreWebView2EnvironmentRequested;
         _backend.CoreWebView2ControllerOptionsRequested -= OnCoreWebView2ControllerOptionsRequested;
@@ -640,7 +644,7 @@ public sealed class NativeWebViewController : IDisposable
 
         NavigationStarted?.Invoke(this, e);
 
-        if (!e.Cancel)
+        if (!e.Cancel && e.AffectsDisplayedDocument)
         {
             _hasNavigationSnapshot = true;
             _currentUrl = e.Uri;
@@ -654,13 +658,14 @@ public sealed class NativeWebViewController : IDisposable
             return;
         }
 
-        if (e.IsSuccess)
+        if (e.IsSuccess && e.AffectsDisplayedDocument)
         {
             _hasNavigationSnapshot = true;
             _currentUrl = e.Uri;
         }
 
-        SyncNavigationStateFromBackend();
+        if (e.AffectsDisplayedDocument)
+            SyncNavigationStateFromBackend();
         NavigationCompleted?.Invoke(this, e);
     }
 
@@ -836,6 +841,12 @@ public sealed class NativeWebViewController : IDisposable
         _canGoForward = e.CanGoForward;
 
         NavigationHistoryChanged?.Invoke(this, e);
+    }
+
+    private void OnNavigationSourceChanged(object? sender, EventArgs e)
+    {
+        if (!IsDisposed)
+            SyncNavigationStateFromBackend();
     }
 
     private void OnCoreWebView2EnvironmentRequested(object? sender, CoreWebViewEnvironmentRequestedEventArgs e)
@@ -1226,7 +1237,7 @@ public sealed class NativeWebDialogController : IDisposable
 
         NavigationStarted?.Invoke(this, e);
 
-        if (!e.Cancel)
+        if (!e.Cancel && e.AffectsDisplayedDocument)
         {
             _hasNavigationSnapshot = true;
             _currentUrl = e.Uri;
@@ -1240,13 +1251,14 @@ public sealed class NativeWebDialogController : IDisposable
             return;
         }
 
-        if (e.IsSuccess)
+        if (e.IsSuccess && e.AffectsDisplayedDocument)
         {
             _hasNavigationSnapshot = true;
             _currentUrl = e.Uri;
         }
 
-        SyncNavigationStateFromBackend();
+        if (e.AffectsDisplayedDocument)
+            SyncNavigationStateFromBackend();
         NavigationCompleted?.Invoke(this, e);
     }
 

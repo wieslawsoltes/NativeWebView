@@ -30,7 +30,7 @@ internal static class NativeWebViewStatusTextNormalizer
     }
 }
 
-/// <summary>Contains a PNG snapshot of the visible embedded WebView viewport.</summary>
+/// <summary>Contains a PNG snapshot of the visible WebView viewport.</summary>
 public sealed class NativeWebViewSnapshot
 {
     private static ReadOnlySpan<byte> PngSignature =>

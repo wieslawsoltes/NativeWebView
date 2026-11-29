@@ -20,8 +20,7 @@ title: "macOS"
 ## Platform Engine Capability
 
 - Embedded view
-- GPU surface rendering
-- Offscreen rendering
+- Composited rendering through a reusable bitmap
 - Dialog
 - Authentication broker
 - Context menu and zoom

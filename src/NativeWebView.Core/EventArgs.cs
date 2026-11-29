@@ -31,6 +31,8 @@ public sealed class NativeWebViewNavigationStartedEventArgs : EventArgs
     public bool IsRedirected { get; }
 
     public bool Cancel { get; set; }
+
+    internal bool AffectsDisplayedDocument { get; init; } = true;
 }
 
 public sealed class NativeWebViewNavigationCompletedEventArgs : EventArgs
@@ -50,6 +52,8 @@ public sealed class NativeWebViewNavigationCompletedEventArgs : EventArgs
     public int? HttpStatusCode { get; }
 
     public string? Error { get; }
+
+    internal bool AffectsDisplayedDocument { get; init; } = true;
 }
 
 public sealed class NativeWebViewMessageReceivedEventArgs : EventArgs

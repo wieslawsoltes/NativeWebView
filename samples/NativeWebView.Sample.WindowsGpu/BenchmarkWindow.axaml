@@ -1,0 +1,21 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        x:Class="NativeWebView.Sample.WindowsGpu.BenchmarkWindow"
+        Title="NativeWebView Windows GPU benchmark"
+        Width="1100"
+        Height="700"
+        Background="Black"
+        WindowStartupLocation="CenterScreen">
+    <Grid RowDefinitions="*,Auto">
+        <Border x:Name="Viewport" ClipToBounds="True" />
+        <Button x:Name="OverlayButton"
+                HorizontalAlignment="Left"
+                VerticalAlignment="Top"
+                Margin="12"
+                Content="Avalonia overlay (click to test)"
+                Click="OnOverlayClick" />
+        <Border Grid.Row="1" Padding="10" Background="Black">
+            <TextBlock x:Name="Status" Text="Starting WebView2…" FontSize="15" Foreground="White" />
+        </Border>
+    </Grid>
+</Window>

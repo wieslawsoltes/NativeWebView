@@ -16,8 +16,5 @@ internal static class BrowserPlatformFeatures
         NativeWebViewFeature.CommandManager |
         NativeWebViewFeature.ZoomControl |
         NativeWebViewFeature.ScriptExecution |
-        NativeWebViewFeature.WebMessageChannel |
-        NativeWebViewFeature.GpuSurfaceRendering |
-        NativeWebViewFeature.OffscreenRendering |
-        NativeWebViewFeature.RenderFrameCapture);
+        NativeWebViewFeature.WebMessageChannel);
 }

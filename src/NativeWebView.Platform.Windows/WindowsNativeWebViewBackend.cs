@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -10,17 +11,19 @@ using NativeWebView.Interop;
 
 namespace NativeWebView.Platform.Windows;
 
-public sealed class WindowsNativeWebViewBackend
+public sealed partial class WindowsNativeWebViewBackend
     : INativeWebViewBackend,
       INativeWebViewFrameSource,
       INativeWebViewPlatformHandleProvider,
       INativeWebViewInstanceConfigurationTarget,
       INativeWebViewNativeControlAttachment,
+      INativeWebViewTabNavigation,
       INativeWebViewFaviconProvider,
       INativeWebViewSnapshotProvider,
       INativeWebViewStatusTextProvider,
       INativeWebViewZoomFactorProvider,
-      INativeWebViewContextMenuBackend
+      INativeWebViewContextMenuBackend,
+      INativeWebViewNavigationSourceBackend
 {
     private const string ContextMenuCaptureScript = """
         (() => {
@@ -38,6 +41,11 @@ public sealed class WindowsNativeWebViewBackend
         })();
         """;
     private const int EInvalidArgHResult = unchecked((int)0x80070057);
+    private const string ClosedDownloadMessage = "The WebView2 controller closed before the download started.";
+    private const string DownloadDestinationExistsMessage = "The download destination already exists.";
+    private const string DownloadDestinationExistsCode = "download-destination-exists";
+    private const int MaxLegacyPathLength = 259;
+    private static readonly TimeSpan DownloadStartingGracePeriod = TimeSpan.FromSeconds(1);
     private static readonly TimeSpan TransientReparentNavigationSuppressionWindow = TimeSpan.FromMilliseconds(750);
     internal const string ControllerOptionsFallbackOriginalExceptionDataKey =
         "NativeWebView.Windows.ControllerOptionsFallbackOriginalException";
@@ -61,6 +69,7 @@ public sealed class WindowsNativeWebViewBackend
     private readonly INativeWebViewCommandManager _commandManager = NativeWebViewBackendSupport.NoopCommandManagerInstance;
     private readonly INativeWebViewCookieManager _cookieManager = NativeWebViewBackendSupport.NoopCookieManagerInstance;
     private readonly NativeWebViewDownloadManager _downloadManager;
+    private readonly DownloadTracker _downloadTracker = new();
     private readonly HashSet<CoreWebView2Frame> _frames = [];
     private readonly RuntimeNavigationReplayState _navigationReplayState = new();
     private readonly ContextMenuIconStreamStore _contextMenuIconStreams = new();
@@ -74,10 +83,16 @@ public sealed class WindowsNativeWebViewBackend
     private CoreWebView2Environment? _environment;
     private CoreWebView2Controller? _controller;
     private CoreWebView2? _coreWebView;
+    private CancellationTokenSource? _controllerLifetime;
+    private CompositionAttachment? _compositionAttachment;
     private NativeWebViewEnvironmentOptions? _preparedEnvironmentOptions;
     private NativeWebViewControllerOptions? _preparedControllerOptions;
 
     private Uri? _currentUrl;
+    private Uri? _pendingScriptNavigation;
+    private long _documentVersion;
+    private bool _documentVersionAdvancedBySourceChange;
+    private InitialDocumentLoad? _initialDocumentLoad;
 
     private GCHandle _selfHandle;
     private nint _parentWindowHandle;
@@ -89,10 +104,13 @@ public sealed class WindowsNativeWebViewBackend
     private int _lastAttachedHeight = 1;
 
     private int _historyIndex = -1;
-    private long _frameSequence;
 
     private bool _isStubInitialized;
+    private bool _hasInitializedRuntime;
     private bool _isRuntimeInitialized;
+    private bool _tabDocumentReady;
+    private Uri? _tabRequestedUri;
+    private ulong? _tabDocumentNavigationId;
     private bool _coreInitializedRaised;
     private bool _runtimeInitializationRequested;
     private bool _disposed;
@@ -107,14 +125,12 @@ public sealed class WindowsNativeWebViewBackend
 
     private double _zoomFactor;
     private DateTimeOffset _suppressSameUrlNavigationUntilUtc;
-    private bool _suppressNextSameUrlNavigationCompletion;
+    private HashSet<ulong>? _suppressedReparentNavigations;
     private string? _headerString;
     private string? _userAgentString;
     private int _snapshotGeneration;
     private string? _statusText;
     private NativeWebViewContextMenuTarget? _activeContextMenuTarget;
-    private readonly Lock _pendingDownloadGate = new();
-    private readonly List<PendingProgrammaticDownload> _pendingProgrammaticDownloads = [];
 
     public WindowsNativeWebViewBackend()
     {
@@ -134,7 +150,8 @@ public sealed class WindowsNativeWebViewBackend
 
     public Uri? CurrentUrl => _currentUrl;
 
-    public bool IsInitialized => _isRuntimeInitialized || _isStubInitialized;
+    // The backend remains initialized while switching its native controller.
+    public bool IsInitialized => !_disposed && (Volatile.Read(ref _hasInitializedRuntime) || _isStubInitialized);
 
     public bool CanGoBack => _canGoBack;
 
@@ -225,8 +242,30 @@ public sealed class WindowsNativeWebViewBackend
     public event EventHandler<NativeWebViewStatusTextChangedEventArgs>? StatusTextChanged;
 
     public event EventHandler<NativeWebViewZoomFactorChangedEventArgs>? ZoomFactorChanged;
+    private event EventHandler<NativeWebViewTabFocusRequestedEventArgs>? TabFocusRequested;
+    private event EventHandler? TabFocusReady;
+
+    event EventHandler<NativeWebViewTabFocusRequestedEventArgs>? INativeWebViewTabNavigation.TabFocusRequested
+    {
+        add => TabFocusRequested += value;
+        remove => TabFocusRequested -= value;
+    }
+
+    event EventHandler? INativeWebViewTabNavigation.TabFocusReady
+    {
+        add => TabFocusReady += value;
+        remove => TabFocusReady -= value;
+    }
 
     public event EventHandler<NativeWebViewNavigationHistoryChangedEventArgs>? NavigationHistoryChanged;
+
+    private event EventHandler? NavigationSourceChanged;
+
+    event EventHandler? INativeWebViewNavigationSourceBackend.NavigationSourceChanged
+    {
+        add => NavigationSourceChanged += value;
+        remove => NavigationSourceChanged -= value;
+    }
 
     public event EventHandler<CoreWebViewEnvironmentRequestedEventArgs>? CoreWebView2EnvironmentRequested;
 
@@ -259,7 +298,7 @@ public sealed class WindowsNativeWebViewBackend
         {
             _runtimeInitializationRequested = true;
 
-            if (_childWindowHandle != IntPtr.Zero)
+            if (HasRuntimeAttachment)
             {
                 await EnsureRuntimeInitializedAsync(cancellationToken).ConfigureAwait(true);
                 return;
@@ -286,6 +325,18 @@ public sealed class WindowsNativeWebViewBackend
         ArgumentNullException.ThrowIfNull(uri);
         EnsureNotDisposed();
         EnsureFeature(NativeWebViewFeature.EmbeddedView, nameof(Navigate));
+
+        if (OperatingSystem.IsWindows())
+        {
+            uri = NormalizeRuntimeNavigationUri(uri);
+            if (uri.Scheme == "javascript")
+            {
+                NavigateScriptUrl(uri);
+                return;
+            }
+
+            _pendingScriptNavigation = null;
+        }
 
         if (ShouldUseRuntimePath())
         {
@@ -323,7 +374,8 @@ public sealed class WindowsNativeWebViewBackend
         {
             if (IsRuntimeReady())
             {
-                _coreWebView!.Reload();
+                CancelRendererReload();
+                ReloadRuntime(_coreWebView!);
             }
             else if (_currentUrl is not null)
             {
@@ -416,7 +468,26 @@ public sealed class WindowsNativeWebViewBackend
         if (ShouldUseRuntimePath())
         {
             await EnsureRuntimeInitializedAsync(cancellationToken).ConfigureAwait(true);
-            return await _coreWebView!.ExecuteScriptAsync(script).ConfigureAwait(true);
+            if (_coreWebView is not { } core || _rendererLifetime is not { } lifetime)
+                return null;
+
+            var rendererToken = lifetime.Token;
+            using var scriptCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, rendererToken);
+            try
+            {
+                scriptCancellation.Token.ThrowIfCancellationRequested();
+                var result = await core.ExecuteScriptAsync(script).WaitAsync(scriptCancellation.Token).ConfigureAwait(true);
+                scriptCancellation.Token.ThrowIfCancellationRequested();
+                return result;
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw new OperationCanceledException(cancellationToken);
+            }
+            catch (OperationCanceledException) when (rendererToken.IsCancellationRequested)
+            {
+                return null;
+            }
         }
 
         EnsureStubInitialized();
@@ -436,7 +507,11 @@ public sealed class WindowsNativeWebViewBackend
             return null;
         }
 
-        await EnsureRuntimeInitializedAsync(cancellationToken).ConfigureAwait(false);
+        await EnsureRuntimeInitializedAsync(cancellationToken).ConfigureAwait(true);
+        var core = _coreWebView;
+        if (core is null)
+            return null;
+
         var faviconUri = TryCreateFaviconUri();
 
         if (format == NativeWebViewFaviconFormat.Original &&
@@ -446,7 +521,7 @@ public sealed class WindowsNativeWebViewBackend
                 faviconUri,
                 NativeWebViewFaviconFormat.Original,
                 (_preparedEnvironmentOptions ?? _instanceConfiguration.EnvironmentOptions).Proxy?.NoProxy == true,
-                cancellationToken).ConfigureAwait(false);
+                cancellationToken).ConfigureAwait(true);
             if (svgFavicon is not null)
             {
                 return svgFavicon;
@@ -456,7 +531,9 @@ public sealed class WindowsNativeWebViewBackend
         var resolvedFormat = format == NativeWebViewFaviconFormat.Original
             ? NativeWebViewFaviconFormat.Png
             : format;
-        return await GetRuntimeFaviconAsync(faviconUri, resolvedFormat, cancellationToken).ConfigureAwait(false);
+        return ReferenceEquals(core, _coreWebView)
+            ? await GetRuntimeFaviconAsync(core, faviconUri, resolvedFormat, cancellationToken).ConfigureAwait(false)
+            : null;
     }
 
     public NativeWebViewSnapshotCapture BeginCaptureSnapshot(CancellationToken cancellationToken = default)
@@ -475,17 +552,20 @@ public sealed class WindowsNativeWebViewBackend
         EnsureNotDisposed();
         cancellationToken.ThrowIfCancellationRequested();
         var coreWebView = _coreWebView;
-        if (coreWebView is null || !_isRuntimeInitialized)
+        if (coreWebView is null || !_isRuntimeInitialized || _rendererLifetime is not { } lifetime)
             return null;
 
+        using var captureCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, lifetime.Token);
         var generation = Volatile.Read(ref _snapshotGeneration);
         try
         {
-            using var stream = new MemoryStream();
+            // WebView2 retains the managed stream while writing. Leave it open if the caller stops waiting.
+            var stream = new MemoryStream();
             await coreWebView
                 .CapturePreviewAsync(CoreWebView2CapturePreviewImageFormat.Png, stream)
+                .WaitAsync(captureCancellation.Token)
                 .ConfigureAwait(true);
-            cancellationToken.ThrowIfCancellationRequested();
+            captureCancellation.Token.ThrowIfCancellationRequested();
             if (!IsSnapshotCaptureCurrent(
                     _disposed,
                     generation,
@@ -499,7 +579,7 @@ public sealed class WindowsNativeWebViewBackend
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            throw;
+            throw new OperationCanceledException(cancellationToken);
         }
         catch
         {
@@ -578,29 +658,59 @@ public sealed class WindowsNativeWebViewBackend
 
         if (ShouldUseRuntimePath())
         {
-            await EnsureRuntimeInitializedAsync(cancellationToken).ConfigureAwait(true);
+            if (_browserRecovery is null && _initialDocumentLoad is null)
+                await EnsureRuntimeInitializedAsync(cancellationToken).ConfigureAwait(true);
+            if (_browserRecovery is not null || _initialDocumentLoad is not null ||
+                _coreWebView is not { } core || _rendererLifetime is not { } lifetime)
+                return new NativeWebViewPrintResult(NativeWebViewPrintStatus.Failed, "The WebView2 document is unavailable for printing.");
 
+            var rendererToken = lifetime.Token;
+            using var printCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, rendererToken);
+            var printToken = printCancellation.Token;
             try
             {
+                printToken.ThrowIfCancellationRequested();
                 if (!string.IsNullOrWhiteSpace(settings?.OutputPath))
                 {
+                    var documentVersion = _documentVersion;
                     var fullPath = Path.GetFullPath(settings.OutputPath!);
                     var directory = Path.GetDirectoryName(fullPath);
                     if (!string.IsNullOrWhiteSpace(directory))
                     {
-                        Directory.CreateDirectory(directory);
+                        // Raw Win32 hosts without a managed synchronization context must stay on the owning STA.
+                        if (SynchronizationContext.Current is null)
+                            Directory.CreateDirectory(directory);
+                        else
+                            await Task.Run(() => Directory.CreateDirectory(directory), printToken)
+                                .WaitAsync(printToken).ConfigureAwait(true);
                     }
 
-                    var printed = await _coreWebView!.PrintToPdfAsync(fullPath, CreatePrintSettings(settings)).ConfigureAwait(true);
+                    printToken.ThrowIfCancellationRequested();
+                    var nativeSettings = CreatePrintSettings(settings);
+                    printToken.ThrowIfCancellationRequested();
+                    if (_documentVersion != documentVersion)
+                        return new NativeWebViewPrintResult(NativeWebViewPrintStatus.Failed, "The WebView2 document changed before PDF export started.");
+                    var printed = await core.PrintToPdfAsync(fullPath, nativeSettings)
+                        .WaitAsync(printToken).ConfigureAwait(true);
+                    printToken.ThrowIfCancellationRequested();
                     return printed
                         ? new NativeWebViewPrintResult(NativeWebViewPrintStatus.Success)
                         : new NativeWebViewPrintResult(NativeWebViewPrintStatus.Failed, $"Failed to write PDF to '{fullPath}'.");
                 }
 
-                var status = await _coreWebView!.PrintAsync(CreatePrintSettings(settings)).ConfigureAwait(true);
+                var status = await core.PrintAsync(CreatePrintSettings(settings)).WaitAsync(printToken).ConfigureAwait(true);
+                printToken.ThrowIfCancellationRequested();
                 return status == CoreWebView2PrintStatus.Succeeded
                     ? new NativeWebViewPrintResult(NativeWebViewPrintStatus.Success)
                     : new NativeWebViewPrintResult(NativeWebViewPrintStatus.Failed, status.ToString());
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw new OperationCanceledException(cancellationToken);
+            }
+            catch (OperationCanceledException) when (rendererToken.IsCancellationRequested)
+            {
+                return new NativeWebViewPrintResult(NativeWebViewPrintStatus.Failed, "The WebView2 renderer stopped before printing completed.");
             }
             catch (Exception ex)
             {
@@ -718,28 +828,80 @@ public sealed class WindowsNativeWebViewBackend
         EnsureNotDisposed();
         EnsureFeature(NativeWebViewFeature.EmbeddedView, nameof(MoveFocus));
 
-        if (!IsRuntimeReady())
-        {
-            return;
-        }
+        if (IsRuntimeReady())
+            TryMoveRuntimeFocus(_controller!, direction, requireVisible: false);
+    }
 
-        _controller!.MoveFocus(direction switch
+    bool INativeWebViewTabNavigation.IsTabFocusControllerReady
+    {
+        get
         {
-            NativeWebViewFocusMoveDirection.Next => CoreWebView2MoveFocusReason.Next,
-            NativeWebViewFocusMoveDirection.Previous => CoreWebView2MoveFocusReason.Previous,
-            _ => CoreWebView2MoveFocusReason.Programmatic,
-        });
+#if WINDOWS
+            if (_compositedPresenter is { } presenter && !presenter.InitialModeApplied.IsCompleted)
+                return false;
+#endif
+            return IsRuntimeReady();
+        }
+    }
+
+    bool INativeWebViewTabNavigation.TryMoveTabFocus(NativeWebViewFocusMoveDirection direction, bool waitForDocument) =>
+        IsRuntimeReady() && CanMoveTabFocusIntoDocument && (!waitForDocument || _tabDocumentReady) &&
+        TryMoveRuntimeFocus(_controller!, direction, requireVisible: true);
+
+    private bool CanMoveTabFocusIntoDocument =>
+        _rendererLifetime is not null && (_tabDocumentReady || (_tabRequestedUri is null && _tabDocumentNavigationId is null));
+
+    private static bool TryMoveRuntimeFocus(CoreWebView2Controller controller, NativeWebViewFocusMoveDirection direction,
+        bool requireVisible)
+    {
+        try
+        {
+            if (requireVisible && !controller.IsVisible)
+                return false;
+
+            controller.MoveFocus(direction switch
+            {
+                NativeWebViewFocusMoveDirection.Next => CoreWebView2MoveFocusReason.Next,
+                NativeWebViewFocusMoveDirection.Previous => CoreWebView2MoveFocusReason.Previous,
+                _ => CoreWebView2MoveFocusReason.Programmatic,
+            });
+            return true;
+        }
+        catch (Exception ex) when (IsClosedRuntimeException(ex))
+        {
+            // Native focus can reach a disconnected controller before the process-exit callback.
+            return false;
+        }
+    }
+
+    private void OnMoveFocusRequested(object? sender, CoreWebView2MoveFocusRequestedEventArgs args)
+    {
+        if (!ReferenceEquals(sender, _controller) || TabFocusRequested is not { } handler)
+            return;
+
+        var hostWindow = Win32.GetAncestor(_parentWindowHandle, Win32.RootAncestor);
+        var nativeFocus = Win32.GetFocus();
+        if (hostWindow == 0 || nativeFocus == 0 || Win32.GetAncestor(nativeFocus, Win32.RootAncestor) != hostWindow)
+            return;
+
+        var direction = args.Reason == CoreWebView2MoveFocusReason.Previous
+            ? NativeWebViewFocusMoveDirection.Previous
+            : NativeWebViewFocusMoveDirection.Next;
+        var request = new NativeWebViewTabFocusRequestedEventArgs(direction);
+        handler(this, request);
+        if (!request.Handled)
+            return;
+
+        args.Handled = true;
+        // Avalonia controls share the root HWND. Restore keyboard input if the browser still owns it.
+        if (nativeFocus != hostWindow && Win32.GetFocus() == nativeFocus)
+            Win32.SetFocus(hostWindow);
     }
 
     public bool SupportsRenderMode(NativeWebViewRenderMode renderMode)
     {
-        return renderMode switch
-        {
-            NativeWebViewRenderMode.Embedded => Features.Supports(NativeWebViewFeature.EmbeddedView),
-            NativeWebViewRenderMode.GpuSurface => Features.Supports(NativeWebViewFeature.GpuSurfaceRendering),
-            NativeWebViewRenderMode.Offscreen => Features.Supports(NativeWebViewFeature.OffscreenRendering),
-            _ => false,
-        };
+        return renderMode == NativeWebViewRenderMode.Embedded &&
+            Features.Supports(NativeWebViewFeature.EmbeddedView);
     }
 
     public Task<NativeWebViewRenderFrame?> CaptureFrameAsync(
@@ -751,19 +913,7 @@ public sealed class WindowsNativeWebViewBackend
         EnsureNotDisposed();
         ArgumentNullException.ThrowIfNull(request);
 
-        if (renderMode == NativeWebViewRenderMode.Embedded || !SupportsRenderMode(renderMode))
-        {
-            return Task.FromResult<NativeWebViewRenderFrame?>(null);
-        }
-
-        return Task.FromResult<NativeWebViewRenderFrame?>(
-            NativeWebViewBackendSupport.CreateSyntheticRenderFrame(
-                Platform,
-                _currentUrl,
-                ref _frameSequence,
-                renderMode,
-                request.PixelWidth,
-                request.PixelHeight));
+        return Task.FromResult<NativeWebViewRenderFrame?>(null);
     }
 
     public bool TryGetPlatformHandle(out NativePlatformHandle handle)
@@ -809,6 +959,9 @@ public sealed class WindowsNativeWebViewBackend
             throw new InvalidOperationException(
                 $"Windows native control attachment requires an HWND parent, but received '{parentHandle.HandleDescriptor}'.");
         }
+
+        if (_compositionAttachment is not null && _childWindowHandle == 0)
+            throw new InvalidOperationException("The Windows browser is already attached to a composition visual.");
 
         if (_childWindowHandle != IntPtr.Zero)
         {
@@ -876,6 +1029,26 @@ public sealed class WindowsNativeWebViewBackend
         DetachFromNativeParentCore(preserveRuntime: false);
     }
 
+    // Used by the Windows GPU sample while the composition presenter is being qualified.
+    [SupportedOSPlatform("windows")]
+    internal async Task<CoreWebView2> InitializeCompositionAsync(
+        nint parentWindow, object rootVisual, Size pixelSize, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        EnsureNotDisposed();
+        ArgumentNullException.ThrowIfNull(rootVisual);
+        ArgumentOutOfRangeException.ThrowIfZero(parentWindow);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(pixelSize.Width);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(pixelSize.Height);
+        if (HasRuntimeAttachment)
+            throw new InvalidOperationException("The Windows browser is already attached to a host.");
+
+        _compositionAttachment = new CompositionAttachment(parentWindow, rootVisual, pixelSize);
+        _attachmentTcs.TrySetResult(true);
+        await InitializeAsync(cancellationToken).ConfigureAwait(true);
+        return _coreWebView!;
+    }
+
     public void DetachFromNativeParent(bool preserveRuntime)
     {
         EnsureNotDisposed();
@@ -890,6 +1063,9 @@ public sealed class WindowsNativeWebViewBackend
         }
 
         _disposed = true;
+        _pendingScriptNavigation = null;
+        _downloadManager.CloseDownloadStarter();
+        _downloadTracker.ObserveAfterOwnerDisposal(_environment);
         try
         {
             DetachFromNativeParentCore(preserveRuntime: false);
@@ -902,7 +1078,7 @@ public sealed class WindowsNativeWebViewBackend
         ReleaseComHandle(ref _viewComHandle);
         ReleaseComHandle(ref _controllerComHandle);
 
-        _environment = null;
+        ReleaseRuntimeEnvironment();
         _coreWebView = null;
         _controller = null;
         _preparedEnvironmentOptions = null;
@@ -910,8 +1086,6 @@ public sealed class WindowsNativeWebViewBackend
         _contextMenuIconStreams.Dispose();
 
         DestroyRequested?.Invoke(this, new NativeWebViewDestroyRequestedEventArgs("Disposed"));
-        _runtimeGate.Dispose();
-        _programmaticDownloadGate.Dispose();
     }
 
     private void DetachFromNativeParentCore(bool preserveRuntime)
@@ -924,29 +1098,44 @@ public sealed class WindowsNativeWebViewBackend
             return;
         }
 
-        SyncNavigationSnapshotFromRuntime();
-        DestroyRuntimeController();
-
-        if (_childWindowHandle != IntPtr.Zero)
+        try
         {
-            Win32.SetWindowLongPtr(_childWindowHandle, Win32.WindowLongIndex.GWLP_USERDATA, IntPtr.Zero);
-
-            if (Win32.IsWindow(_childWindowHandle))
+            try
             {
-                Win32.DestroyWindow(_childWindowHandle);
+                SyncNavigationSnapshotFromRuntime();
+            }
+            finally
+            {
+                DestroyRuntimeController();
             }
         }
-
-        DestroyParkingWindow();
-
-        if (_selfHandle.IsAllocated)
+        finally
         {
-            _selfHandle.Free();
-        }
+            CancelBrowserRecovery();
+            Volatile.Write(ref _hasInitializedRuntime, false);
 
-        _childWindowHandle = IntPtr.Zero;
-        _parentWindowHandle = IntPtr.Zero;
-        _attachmentTcs = CreatePendingAttachmentSource();
+            if (_childWindowHandle != IntPtr.Zero)
+            {
+                Win32.SetWindowLongPtr(_childWindowHandle, Win32.WindowLongIndex.GWLP_USERDATA, IntPtr.Zero);
+
+                if (Win32.IsWindow(_childWindowHandle))
+                {
+                    Win32.DestroyWindow(_childWindowHandle);
+                }
+            }
+
+            DestroyParkingWindow();
+
+            if (_selfHandle.IsAllocated)
+            {
+                _selfHandle.Free();
+            }
+
+            _childWindowHandle = IntPtr.Zero;
+            _parentWindowHandle = IntPtr.Zero;
+            _attachmentTcs = CreatePendingAttachmentSource();
+            ClearCompositionAttachment();
+        }
     }
 
     private void ReparentPreservedChildWindow(nint parentWindowHandle)
@@ -1005,10 +1194,14 @@ public sealed class WindowsNativeWebViewBackend
             return _parkingWindowHandle;
         }
 
-        EnsureChildWindowClassRegistered();
+        _parkingWindowHandle = CreateParkingWindow(_lastAttachedWidth, _lastAttachedHeight);
+        return _parkingWindowHandle;
+    }
 
-        var instanceHandle = Win32.GetModuleHandle(null);
-        _parkingWindowHandle = Win32.CreateWindowEx(
+    private static nint CreateParkingWindow(int width, int height)
+    {
+        EnsureChildWindowClassRegistered();
+        return Win32.CreateWindowEx(
             0,
             Win32.ChildWindowClassName,
             string.Empty,
@@ -1017,14 +1210,12 @@ public sealed class WindowsNativeWebViewBackend
             Win32.WindowStyles.WS_CLIPCHILDREN,
             -32000,
             -32000,
-            _lastAttachedWidth,
-            _lastAttachedHeight,
+            width,
+            height,
             IntPtr.Zero,
             IntPtr.Zero,
-            instanceHandle,
+            Win32.GetModuleHandle(null),
             IntPtr.Zero);
-
-        return _parkingWindowHandle;
     }
 
     private void ResizeParkingWindow()
@@ -1096,9 +1287,13 @@ public sealed class WindowsNativeWebViewBackend
         if (userData != IntPtr.Zero)
         {
             var handle = GCHandle.FromIntPtr(userData);
-            if (handle.IsAllocated && handle.Target is WindowsNativeWebViewBackend backend)
+            if (handle.IsAllocated)
             {
-                return backend.ProcessChildWindowMessage(hwnd, message, wParam, lParam);
+                var target = handle.Target;
+                if (target is WindowsNativeWebViewBackend backend)
+                    return backend.ProcessChildWindowMessage(hwnd, message, wParam, lParam);
+                if (target is DownloadTracker.RetainedController retained && retained.ProcessMessage(message, wParam))
+                    return IntPtr.Zero;
             }
         }
 
@@ -1107,19 +1302,27 @@ public sealed class WindowsNativeWebViewBackend
 
     private IntPtr ProcessChildWindowMessage(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam)
     {
-        switch (message)
+        try
         {
-            case Win32.WindowMessage.WM_SIZE:
-                UpdateControllerBounds();
-                break;
+            switch (message)
+            {
+                // The Composited presenter applies its viewport after the resize settles.
+                case Win32.WindowMessage.WM_SIZE when _compositionAttachment is null:
+                    UpdateControllerBounds();
+                    break;
 
-            case Win32.WindowMessage.WM_SETFOCUS:
-                if (IsRuntimeReady())
-                {
-                    _controller!.MoveFocus(CoreWebView2MoveFocusReason.Programmatic);
-                }
+                case Win32.WindowMessage.WM_SETFOCUS:
+                    if (IsRuntimeReady())
+                    {
+                        _controller!.MoveFocus(CoreWebView2MoveFocusReason.Programmatic);
+                    }
 
-                break;
+                    break;
+            }
+        }
+        catch (Exception ex) when (IsClosedRuntimeException(ex))
+        {
+            // The browser can disconnect before WebView2 delivers the process-exit event.
         }
 
         return Win32.DefWindowProc(hwnd, message, wParam, lParam);
@@ -1143,71 +1346,39 @@ public sealed class WindowsNativeWebViewBackend
     {
         cancellationToken.ThrowIfCancellationRequested();
 
+#if WINDOWS
+        // Wait outside the runtime gate. The presenter needs it to select the initial controller.
+        while (_compositedPresenter is { } presenter && !presenter.InitialModeApplied.IsCompleted)
+            await presenter.InitialModeApplied.WaitAsync(cancellationToken).ConfigureAwait(true);
+#endif
         if (IsRuntimeReady())
         {
             return;
         }
 
-        await _runtimeGate.WaitAsync(cancellationToken).ConfigureAwait(true);
+        await WaitForRuntimeMutationAsync(cancellationToken).ConfigureAwait(true);
         try
         {
-            if (IsRuntimeReady())
+            EnsureNotDisposed();
+            if (!IsRuntimeReady())
             {
-                return;
+                await WaitForAttachmentAsync(cancellationToken).ConfigureAwait(true);
+                await InitializeAttachedRuntimeAsync(cancellationToken).ConfigureAwait(true);
             }
+        }
+        finally
+        {
+            _runtimeGate.Release();
+        }
+    }
 
-            await WaitForAttachmentAsync(cancellationToken).ConfigureAwait(true);
-            EnsurePreparedInitializationOptions();
-
-            if (_environment is null)
-            {
-                _environment = await CreateRuntimeEnvironmentAsync(_preparedEnvironmentOptions!)
-                    .ConfigureAwait(true);
-            }
-
-            if (_childWindowHandle == IntPtr.Zero)
-            {
-                throw new InvalidOperationException("Cannot initialize WebView2 without an attached child HWND.");
-            }
-
-            _controller = await CreateRuntimeControllerAsync(
-                _environment,
-                _childWindowHandle,
-                _preparedControllerOptions,
-                cancellationToken).ConfigureAwait(true);
-
-            _coreWebView = _controller.CoreWebView2;
-            await _coreWebView.AddScriptToExecuteOnDocumentCreatedAsync(ContextMenuCaptureScript).ConfigureAwait(true);
-            if (_instanceConfiguration.DocumentStartScripts.Any(
-                    static script => script.FrameScope == NativeWebViewScriptFrameScope.MainFrame))
-            {
-                var bootstrapRegistrationId = await _coreWebView
-                    .AddScriptToExecuteOnDocumentCreatedAsync(
-                        WindowsDocumentStartScriptSourceBuilder.MainFrameBootstrapSource)
-                    .ConfigureAwait(true);
-                if (string.IsNullOrWhiteSpace(bootstrapRegistrationId))
-                    throw new InvalidOperationException("WebView2 did not register the main-frame script bootstrap.");
-            }
-
-            foreach (var documentStartScript in _instanceConfiguration.DocumentStartScripts)
-            {
-                var source = WindowsDocumentStartScriptSourceBuilder.Build(documentStartScript);
-                var registrationId = await _coreWebView.AddScriptToExecuteOnDocumentCreatedAsync(source).ConfigureAwait(true);
-                if (string.IsNullOrWhiteSpace(registrationId))
-                    throw new InvalidOperationException("WebView2 did not register a requested document-start script.");
-            }
-            CaptureRuntimeHandles();
-            AttachRuntimeEvents();
-            ApplyRuntimeSettings();
-            UpdateControllerBounds();
-            SyncNavigationSnapshotFromRuntime(updatePendingNavigation: false);
-            var pendingNavigation = PublishRuntimeReady();
-            if (pendingNavigation.Uri is not null)
-            {
-                NavigateRuntimeIfCurrent(pendingNavigation);
-            }
-
-            RaiseInitializedIfNeeded(success: true, initializationException: null, nativeObject: _coreWebView);
+    [SupportedOSPlatform("windows")]
+    private async Task InitializeAttachedRuntimeAsync(CancellationToken cancellationToken, bool reportInitializationFailure = true)
+    {
+        try
+        {
+            if (!await TryInitializeAttachedRuntimeAsync(cancellationToken, retryOnBrowserExit: true).ConfigureAwait(true))
+                await TryInitializeAttachedRuntimeAsync(cancellationToken, retryOnBrowserExit: false).ConfigureAwait(true);
         }
         catch (Exception ex)
         {
@@ -1220,18 +1391,141 @@ public sealed class WindowsNativeWebViewBackend
                 ex.Data["NativeWebView.RuntimeInitializationCleanupException"] = cleanupException;
             }
 
-            RaiseInitializedIfNeeded(success: false, initializationException: ex, nativeObject: null);
+            if (reportInitializationFailure)
+                RaiseInitializedIfNeeded(success: false, initializationException: ex, nativeObject: null);
             throw;
+        }
+    }
+
+    [SupportedOSPlatform("windows")]
+    private async Task<bool> TryInitializeAttachedRuntimeAsync(CancellationToken cancellationToken, bool retryOnBrowserExit)
+    {
+        EnsureNotDisposed();
+        EnsurePreparedInitializationOptions();
+        cancellationToken.ThrowIfCancellationRequested();
+
+        var environment = _environment;
+        if (environment is null)
+        {
+            environment = await CreateRuntimeEnvironmentAsync(_preparedEnvironmentOptions!).ConfigureAwait(true);
+            EnsureNotDisposed();
+            ObserveRuntimeEnvironment(environment);
+        }
+
+        var composition = _compositionAttachment;
+        var controllerParentWindow = composition?.ParentWindow ?? _childWindowHandle;
+        if (controllerParentWindow == IntPtr.Zero)
+            throw new InvalidOperationException("Cannot initialize WebView2 without an attached HWND.");
+
+        _controller = await CreateRuntimeControllerAsync(environment, controllerParentWindow,
+            _preparedControllerOptions, composition is not null, cancellationToken).ConfigureAwait(true);
+        EnsureNotDisposed();
+        cancellationToken.ThrowIfCancellationRequested();
+
+        var core = _coreWebView = _controller.CoreWebView2;
+        _controllerLifetime = new CancellationTokenSource();
+        _rendererLifetime = new CancellationTokenSource();
+        var startup = _browserStartup = new BrowserStartup(core.BrowserProcessId);
+        using var initialization = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _controllerLifetime.Token);
+        var initializationToken = initialization.Token;
+        try
+        {
+            core.ProcessFailed += OnProcessFailed;
+            if (_controller is CoreWebView2CompositionController compositionController && composition is not null)
+            {
+                compositionController.RootVisualTarget = composition.RootVisual;
+                compositionController.ShouldDetectMonitorScaleChanges = false;
+                compositionController.RasterizationScale = composition.RasterizationScale;
+                compositionController.BoundsMode = CoreWebView2BoundsMode.UseRawPixels;
+                compositionController.IsVisible = composition.InitiallyVisible;
+            }
+
+            await RegisterDocumentStartScriptsAsync(core, initializationToken).ConfigureAwait(true);
+            initializationToken.ThrowIfCancellationRequested();
+            EnsureNotDisposed();
+            CaptureRuntimeHandles();
+            AttachRuntimeEvents();
+            ApplyRuntimeSettings();
+            UpdateControllerBounds();
+            SyncNavigationSnapshotFromRuntime(updatePendingNavigation: false);
+            initializationToken.ThrowIfCancellationRequested();
+            _browserProcessId = startup.ProcessId;
+            _browserStartup = null;
+            var pendingNavigation = PublishRuntimeReady();
+            RunPendingScriptNavigation(core, environment);
+            if (pendingNavigation.Uri is { } requested)
+            {
+                var originalSource = TryCreateUri(core.Source);
+                if (!TabRequestMatches(requested, originalSource, UriComponents.AbsoluteUri & ~UriComponents.Fragment))
+                    _initialDocumentLoad = new InitialDocumentLoad(originalSource);
+                NavigateRuntimeIfCurrent(pendingNavigation);
+            }
+
+            Volatile.Write(ref _hasInitializedRuntime, true);
+            RaiseInitializedIfNeeded(success: true, initializationException: null, nativeObject: core);
+            NotifyTabFocusReady();
+#if WINDOWS
+            _compositedPresenter?.Update();
+#endif
+            return true;
+        }
+        catch (Exception ex) when (startup.HasExited)
+        {
+            // Cancellation can resume registration inside a WebView2 process-exit callback.
+            await Task.Yield();
+            try
+            {
+                DestroyRuntimeController(browserProcessExited: true);
+                if (retryOnBrowserExit)
+                    await WaitForBrowserExitAsync(startup.ProcessExited.Task, cancellationToken).ConfigureAwait(true);
+            }
+            finally
+            {
+                if (ReferenceEquals(environment, _environment))
+                    ReleaseRuntimeEnvironment();
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            if (retryOnBrowserExit && !_disposed && ReferenceEquals(composition, _compositionAttachment) &&
+                controllerParentWindow == (composition?.ParentWindow ?? _childWindowHandle))
+                return false;
+
+            throw new InvalidOperationException("The WebView2 browser process exited during initialization.", ex);
         }
         finally
         {
-            _runtimeGate.Release();
+            _browserStartup = null;
+        }
+    }
+
+    private async Task RegisterDocumentStartScriptsAsync(CoreWebView2 core, CancellationToken cancellationToken)
+    {
+        await RegisterAsync(ContextMenuCaptureScript).ConfigureAwait(true);
+        if (_instanceConfiguration.DocumentStartScripts.Any(
+                static script => script.FrameScope == NativeWebViewScriptFrameScope.MainFrame))
+        {
+            var id = await RegisterAsync(WindowsDocumentStartScriptSourceBuilder.MainFrameBootstrapSource).ConfigureAwait(true);
+            if (string.IsNullOrWhiteSpace(id))
+                throw new InvalidOperationException("WebView2 did not register the main-frame script bootstrap.");
+        }
+
+        foreach (var script in _instanceConfiguration.DocumentStartScripts)
+        {
+            var id = await RegisterAsync(WindowsDocumentStartScriptSourceBuilder.Build(script)).ConfigureAwait(true);
+            if (string.IsNullOrWhiteSpace(id))
+                throw new InvalidOperationException("WebView2 did not register a requested document-start script.");
+        }
+
+        Task<string> RegisterAsync(string source)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return core.AddScriptToExecuteOnDocumentCreatedAsync(source).WaitAsync(cancellationToken);
         }
     }
 
     private async Task WaitForAttachmentAsync(CancellationToken cancellationToken)
     {
-        if (_childWindowHandle != IntPtr.Zero)
+        if (HasRuntimeAttachment)
         {
             return;
         }
@@ -1309,7 +1603,20 @@ public sealed class WindowsNativeWebViewBackend
     [SupportedOSPlatformGuard("windows")]
     private bool ShouldUseRuntimePath()
     {
-        return OperatingSystem.IsWindows() && _childWindowHandle != IntPtr.Zero;
+        return OperatingSystem.IsWindows() && HasRuntimeAttachment;
+    }
+
+    private bool HasRuntimeAttachment => _childWindowHandle != IntPtr.Zero || _compositionAttachment is not null;
+
+    private sealed record CompositionAttachment(nint ParentWindow, object RootVisual, Size PixelSize, double RasterizationScale = 1,
+        bool InitiallyVisible = true);
+
+    private void ClearCompositionAttachment()
+    {
+        _compositionAttachment = null;
+#if WINDOWS
+        DisposeCompositionVisual();
+#endif
     }
 
     private bool IsRuntimeReady()
@@ -1330,6 +1637,38 @@ public sealed class WindowsNativeWebViewBackend
         return new PendingRuntimeNavigation(request.Uri, request.Version, request.IsRuntimeReady);
     }
 
+    [SupportedOSPlatform("windows")]
+    private void NavigateScriptUrl(Uri uri)
+    {
+        _runtimeInitializationRequested = true;
+        if (IsRuntimeReady())
+        {
+            NavigateCore(_coreWebView!, _environment, uri);
+            return;
+        }
+
+        // Commands queued before attachment run once on the next ready controller.
+        _pendingScriptNavigation = uri;
+        if (ShouldUseRuntimePath())
+            _ = TryInitializeRuntimeInBackgroundAsync();
+    }
+
+    private void RunPendingScriptNavigation(CoreWebView2 core, CoreWebView2Environment environment)
+    {
+        if (_pendingScriptNavigation is not { } uri)
+            return;
+
+        _pendingScriptNavigation = null;
+        try
+        {
+            NavigateCore(core, environment, uri);
+        }
+        catch (Exception ex) when (ex is ArgumentException or COMException || IsClosedRuntimeException(ex))
+        {
+            Trace.TraceWarning("Could not run a queued WebView2 script navigation: {0}", ex.Message);
+        }
+    }
+
     private PendingRuntimeNavigation PublishRuntimeReady()
     {
         Volatile.Write(ref _isRuntimeInitialized, true);
@@ -1346,7 +1685,7 @@ public sealed class WindowsNativeWebViewBackend
         if (!_navigationReplayState.IsCurrent(request, _disposed, IsRuntimeReady()))
             return;
 
-        NavigateCore(navigation.Uri!);
+        NavigateCore(request);
     }
 
     private void NavigateFallback(Uri uri)
@@ -1385,31 +1724,92 @@ public sealed class WindowsNativeWebViewBackend
         }
     }
 
-    private void NavigateCore(Uri uri)
+    private void NavigateCore(RuntimeNavigationRequest request)
     {
-        if (_coreWebView is null)
+        if (_coreWebView is not { } core)
         {
             return;
         }
 
+        // Record the request before WebView2 assigns a navigation ID. A replacement
+        // can be requested from inside the first NavigationStarting callback. A fragment
+        // change in the current document may have no navigation ID.
+        var uri = request.Uri!;
+        var pendingInitialLoad = _initialDocumentLoad;
+        var hasFragment = uri.IsAbsoluteUri && uri.Fragment.Length != 0;
+        var currentSource = !_tabDocumentReady || pendingInitialLoad is not null || hasFragment ? TryCreateUri(core.Source) : null;
+        var matchesCurrentDocument = TabRequestMatches(uri, currentSource, UriComponents.AbsoluteUri & ~UriComponents.Fragment);
+        var isFragmentNavigation = matchesCurrentDocument && (hasFragment || currentSource!.Fragment.Length != 0);
+        var alreadyAtFragment = hasFragment && matchesCurrentDocument && TabRequestMatches(uri, currentSource);
+        var selectsOriginalDocument = matchesCurrentDocument && pendingInitialLoad?.IsOriginalDocument(uri) == true;
+        var waitForTabDocument = !_tabDocumentReady && !isFragmentNavigation;
+        var previousRequest = _tabRequestedUri;
+        var previousNavigationId = _tabDocumentNavigationId;
+        if (waitForTabDocument)
+        {
+            _tabRequestedUri = uri;
+            _tabDocumentNavigationId = null;
+        }
+
+        var initialLoad = isFragmentNavigation ? null : pendingInitialLoad;
+        var previousInitialRequest = initialLoad?.RequestedUri;
+        var previousInitialNavigation = initialLoad?.NavigationId;
+        if (initialLoad is not null)
+        {
+            initialLoad.RequestedUri = uri;
+            initialLoad.NavigationId = null;
+        }
+
+        var reload = _rendererReload;
+        var previousReplacement = reload?.Replacement;
+        var replacement = reload is null ? null : new RendererReplacement(uri);
+        reload?.SetReplacement(replacement);
+        try
+        {
+            NavigateCore(core, _environment, uri);
+            if (alreadyAtFragment)
+                _navigationReplayState.SettleSameDocumentRequestIfCurrent(request);
+            if (selectsOriginalDocument && ReferenceEquals(_initialDocumentLoad, pendingInitialLoad))
+                _initialDocumentLoad = null;
+        }
+        catch
+        {
+            if (waitForTabDocument && ReferenceEquals(_tabRequestedUri, uri))
+            {
+                _tabRequestedUri = previousRequest;
+                _tabDocumentNavigationId = previousNavigationId;
+            }
+            if (initialLoad is not null && ReferenceEquals(initialLoad.RequestedUri, uri))
+            {
+                initialLoad.RequestedUri = previousInitialRequest;
+                initialLoad.NavigationId = previousInitialNavigation;
+            }
+            if (reload is not null && ReferenceEquals(reload.Replacement, replacement))
+                reload.SetReplacement(previousReplacement is { } previous ? new RendererReplacement(previous.Uri) : null);
+            throw;
+        }
+    }
+
+    private void NavigateCore(CoreWebView2 core, CoreWebView2Environment? environment, Uri uri)
+    {
         var navigationTarget = uri.IsAbsoluteUri
             ? uri.AbsoluteUri
             : uri.ToString();
 
         if (!string.IsNullOrWhiteSpace(_headerString) &&
-            _environment is not null &&
+            environment is not null &&
             (uri.IsAbsoluteUri && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps)))
         {
-            var request = _environment.CreateWebResourceRequest(
+            var request = environment.CreateWebResourceRequest(
                 navigationTarget,
                 "GET",
                 null,
                 _headerString);
-            _coreWebView.NavigateWithWebResourceRequest(request);
+            core.NavigateWithWebResourceRequest(request);
             return;
         }
 
-        _coreWebView.Navigate(navigationTarget);
+        core.Navigate(navigationTarget);
     }
 
     private void ApplyRuntimeSettings()
@@ -1457,7 +1857,9 @@ public sealed class WindowsNativeWebViewBackend
         }
 
         _coreWebView.NavigationStarting += OnNavigationStarting;
-        _coreWebView.ProcessFailed += OnProcessFailed;
+        _coreWebView.SourceChanged += OnSourceChanged;
+        _coreWebView.ContentLoading += OnContentLoading;
+        _coreWebView.DOMContentLoaded += OnDocumentLoaded;
         _coreWebView.NavigationCompleted += OnNavigationCompleted;
         _coreWebView.WebMessageReceived += OnWebMessageReceived;
         _coreWebView.HistoryChanged += OnHistoryChanged;
@@ -1471,30 +1873,34 @@ public sealed class WindowsNativeWebViewBackend
         _coreWebView.WebResourceRequested += OnWebResourceRequested;
         _coreWebView.AddWebResourceRequestedFilter("*", CoreWebView2WebResourceContext.All);
         _controller.ZoomFactorChanged += OnZoomFactorChanged;
+        _controller.MoveFocusRequested += OnMoveFocusRequested;
         SetStatusText(_coreWebView.StatusBarText);
     }
 
-    private void DetachRuntimeEvents()
+    private void DetachRuntimeEvents(CoreWebView2? coreWebView, CoreWebView2Controller? controller)
     {
-        if (_coreWebView is not null)
+        if (coreWebView is not null)
         {
-            _coreWebView.NavigationStarting -= OnNavigationStarting;
-            _coreWebView.ProcessFailed -= OnProcessFailed;
-            _coreWebView.NavigationCompleted -= OnNavigationCompleted;
-            _coreWebView.WebMessageReceived -= OnWebMessageReceived;
-            _coreWebView.HistoryChanged -= OnHistoryChanged;
-            _coreWebView.FaviconChanged -= OnFaviconChanged;
-            _coreWebView.StatusBarTextChanged -= OnStatusBarTextChanged;
-            _coreWebView.DownloadStarting -= OnDownloadStarting;
-            _coreWebView.NewWindowRequested -= OnNewWindowRequested;
-            _coreWebView.ContextMenuRequested -= OnContextMenuRequested;
-            _coreWebView.FrameCreated -= OnFrameCreated;
-            _coreWebView.WindowCloseRequested -= OnWindowCloseRequested;
-            _coreWebView.WebResourceRequested -= OnWebResourceRequested;
+            coreWebView.ProcessFailed -= OnProcessFailed;
+            coreWebView.NavigationStarting -= OnNavigationStarting;
+            coreWebView.SourceChanged -= OnSourceChanged;
+            coreWebView.ContentLoading -= OnContentLoading;
+            coreWebView.DOMContentLoaded -= OnDocumentLoaded;
+            coreWebView.NavigationCompleted -= OnNavigationCompleted;
+            coreWebView.WebMessageReceived -= OnWebMessageReceived;
+            coreWebView.HistoryChanged -= OnHistoryChanged;
+            coreWebView.FaviconChanged -= OnFaviconChanged;
+            coreWebView.StatusBarTextChanged -= OnStatusBarTextChanged;
+            coreWebView.DownloadStarting -= OnDownloadStarting;
+            coreWebView.NewWindowRequested -= OnNewWindowRequested;
+            coreWebView.ContextMenuRequested -= OnContextMenuRequested;
+            coreWebView.FrameCreated -= OnFrameCreated;
+            coreWebView.WindowCloseRequested -= OnWindowCloseRequested;
+            coreWebView.WebResourceRequested -= OnWebResourceRequested;
 
             try
             {
-                _coreWebView.RemoveWebResourceRequestedFilter("*", CoreWebView2WebResourceContext.All);
+                coreWebView.RemoveWebResourceRequestedFilter("*", CoreWebView2WebResourceContext.All);
             }
             catch
             {
@@ -1502,25 +1908,41 @@ public sealed class WindowsNativeWebViewBackend
             }
         }
 
-        if (_controller is not null)
+        if (controller is not null)
         {
-            _controller.ZoomFactorChanged -= OnZoomFactorChanged;
+            controller.ZoomFactorChanged -= OnZoomFactorChanged;
+            controller.MoveFocusRequested -= OnMoveFocusRequested;
         }
 
         foreach (var frame in _frames.ToArray())
             UntrackLiveFrame(frame);
-        _activeContextMenuTarget = null;
-        ClearCachedContextMenuItems();
-        _contextMenuIconStreams.Reset();
-        SetStatusText(null);
     }
 
-    private void DestroyRuntimeController()
+    private void DestroyRuntimeController(bool browserProcessExited = false)
     {
         Interlocked.Increment(ref _snapshotGeneration);
         Volatile.Write(ref _isRuntimeInitialized, false);
+        _tabDocumentReady = false;
+        _tabRequestedUri = null;
+        _tabDocumentNavigationId = null;
+        _initialDocumentLoad = null;
+        _documentVersionAdvancedBySourceChange = false;
+        _browserProcessId = 0;
+        _suppressSameUrlNavigationUntilUtc = default;
+        _suppressedReparentNavigations = null;
         _navigationReplayState.RuntimeDestroyed();
-        if (_controller is null && _coreWebView is null)
+        var controller = _controller;
+        var coreWebView = _coreWebView;
+        using var lifetime = _controllerLifetime;
+        _controllerLifetime = null;
+        _controller = null;
+        _coreWebView = null;
+        _lastRendererReload = 0;
+        EndRendererOperations();
+        lifetime?.Cancel();
+        if (_downloadTracker.ProgrammaticHost is { } programmatic)
+            ReleaseProgrammaticDownloadHost(programmatic, keepDownloads: !browserProcessExited);
+        if (controller is null && coreWebView is null)
         {
             return;
         }
@@ -1530,7 +1952,7 @@ public sealed class WindowsNativeWebViewBackend
         {
             try
             {
-                DetachRuntimeEvents();
+                DetachRuntimeEvents(coreWebView, controller);
             }
             catch (Exception ex)
             {
@@ -1540,26 +1962,39 @@ public sealed class WindowsNativeWebViewBackend
             ReleaseComHandle(ref _viewComHandle);
             ReleaseComHandle(ref _controllerComHandle);
 
-            if (_controller is not null)
+            if (controller is not null &&
+                (browserProcessExited || coreWebView is null || detachException is not null ||
+                 !_downloadTracker.TryRetainController(coreWebView, controller)))
             {
                 try
                 {
-                    _controller.Close();
+                    if (!browserProcessExited && coreWebView is not null)
+                        _downloadTracker.CancelControllerDownloads(coreWebView);
                 }
-                catch
+                finally
                 {
-                    // Best-effort shutdown.
+                    try
+                    {
+                        controller.Close();
+                    }
+                    catch
+                    {
+                        // Best-effort shutdown.
+                    }
                 }
             }
         }
         finally
         {
-            _controller = null;
-            _coreWebView = null;
+            _frames.Clear();
+            _activeContextMenuTarget = null;
+            ClearCachedContextMenuItems();
+            _contextMenuIconStreams.Reset();
+            SetStatusText(null);
             UpdateHistorySnapshot(canGoBack: false, canGoForward: false);
         }
 
-        if (detachException is not null)
+        if (detachException is not null && !browserProcessExited)
             throw detachException;
     }
 
@@ -1582,7 +2017,16 @@ public sealed class WindowsNativeWebViewBackend
 
     private void UpdateControllerBounds()
     {
-        if (_controller is null || _childWindowHandle == IntPtr.Zero)
+        if (_controller is null)
+            return;
+
+        if (_compositionAttachment is { } composition)
+        {
+            _controller.Bounds = new Rectangle(Point.Empty, composition.PixelSize);
+            return;
+        }
+
+        if (_childWindowHandle == IntPtr.Zero)
         {
             return;
         }
@@ -1612,9 +2056,17 @@ public sealed class WindowsNativeWebViewBackend
 
     private void OnProcessFailed(object? sender, CoreWebView2ProcessFailedEventArgs e)
     {
-        if (IsTerminalProcessFailure((int)e.ProcessFailedKind))
-            NavigationCompleted?.Invoke(this, new NativeWebViewNavigationCompletedEventArgs(
-                _currentUrl, false, error: "browser-process-failed"));
+        if (_disposed || _coreWebView is not { } core || !ReferenceEquals(sender, core))
+            return;
+
+        var kind = e.ProcessFailedKind;
+        if (!IsTerminalProcessFailure((int)kind))
+            return;
+
+        if (kind == CoreWebView2ProcessFailedKind.BrowserProcessExited && OperatingSystem.IsWindows())
+            BeginBrowserRecovery(_browserStartup?.ProcessId ?? _browserProcessId, exitObserved: false);
+        else if (kind == CoreWebView2ProcessFailedKind.RenderProcessExited && IsRuntimeReady())
+            BeginRendererRecovery(core);
     }
 
     // Use the native enum value at this boundary without requiring consumers to reference WebView2.
@@ -1623,35 +2075,169 @@ public sealed class WindowsNativeWebViewBackend
 
     private void OnNavigationStarting(object? sender, CoreWebView2NavigationStartingEventArgs e)
     {
+        if (sender is not CoreWebView2 core || !ReferenceEquals(core, _coreWebView))
+            return;
+
         _activeContextMenuTarget = null;
         var uri = TryCreateUri(e.Uri);
+        var replacement = _rendererReload?.Replacement;
         _navigationReplayState.TrackNavigationStarted(e.NavigationId, uri, e.IsRedirected);
-        if (ShouldSuppressTransientSameUrlNavigation(uri, e.IsRedirected))
+
+        if (!_tabDocumentReady && !e.IsRedirected &&
+            (_tabRequestedUri is not { IsAbsoluteUri: true } requested || TabRequestMatches(requested, uri)))
+        {
+            _tabRequestedUri = null;
+            _tabDocumentNavigationId = e.NavigationId;
+        }
+
+        if (ShouldSuppressTransientSameUrlNavigation(core, uri, e))
         {
             e.Cancel = true;
-            _suppressNextSameUrlNavigationCompletion = true;
+            (_suppressedReparentNavigations ??= []).Add(e.NavigationId);
+            ResolveRendererReplacement(replacement, uri);
+            ResumeRendererReload(core, e.NavigationId);
             return;
+        }
+
+        var initialLoad = _initialDocumentLoad;
+        if (initialLoad is not null && !e.IsRedirected &&
+            (initialLoad.RequestedUri is not { IsAbsoluteUri: true } initialRequest || TabRequestMatches(initialRequest, uri)))
+        {
+            initialLoad.RequestedUri = null;
+            initialLoad.NavigationId = e.NavigationId;
         }
 
         var forwarded = new NativeWebViewNavigationStartedEventArgs(uri, e.IsRedirected);
         NavigationStarted?.Invoke(this, forwarded);
         e.Cancel = forwarded.Cancel;
+        if (e.Cancel)
+        {
+            if (initialLoad is not null && initialLoad.NavigationId == e.NavigationId)
+                initialLoad.NavigationId = null;
+            ResolveRendererReplacement(replacement, uri);
+            ResumeRendererReload(core, e.NavigationId);
+            return;
+        }
+
+        if (!e.IsRedirected)
+            _documentVersionAdvancedBySourceChange = false;
+        TrackRendererNavigation(e.NavigationId);
+        ResolveRendererReplacement(replacement, uri);
+    }
+
+    private void OnSourceChanged(object? sender, CoreWebView2SourceChangedEventArgs e)
+    {
+        if (sender is not CoreWebView2 core || !ReferenceEquals(core, _coreWebView))
+            return;
+
+        if (e.IsNewDocument)
+        {
+            // WebView2 can already print this document before it raises ContentLoading.
+            _documentVersion++;
+            _documentVersionAdvancedBySourceChange = true;
+            if (_initialDocumentLoad is { HasCommittedDocument: false } initialLoad &&
+                TryCreateUri(core.Source) is { } source && !initialLoad.IsOriginalDocument(source))
+                initialLoad.HasCommittedDocument = true;
+            return;
+        }
+
+        var uri = TryCreateUri(core.Source);
+        if (uri is { IsAbsoluteUri: true } && _navigationReplayState.TryUpdateSameDocumentReached(uri, out var completedRequest))
+        {
+            UpdateCurrentNavigationSource(uri);
+            // An explicit request can select the original document after a canceled startup.
+            if (completedRequest && _initialDocumentLoad?.IsOriginalDocument(uri) == true)
+                _initialDocumentLoad = null;
+        }
+
+        ResolveRendererReplacement(_rendererReload?.Replacement, uri);
+        if (_tabRequestedUri is not { } requested || !TabRequestMatches(requested, uri))
+            return;
+
+        // Fragment navigation can change the URL without a new navigation ID.
+        _tabRequestedUri = null;
+        NotifyTabFocusReady();
+    }
+
+    private static bool TabRequestMatches(Uri requested, Uri? nativeUri, UriComponents components = UriComponents.AbsoluteUri) =>
+        nativeUri is { IsAbsoluteUri: true } && requested.IsAbsoluteUri &&
+        Uri.Compare(requested, nativeUri, components, UriFormat.SafeUnescaped, StringComparison.Ordinal) == 0;
+
+    private void UpdateCurrentNavigationSource(Uri uri)
+    {
+        _currentUrl = uri;
+        NavigationSourceChanged?.Invoke(this, EventArgs.Empty);
+    }
+
+    private void OnContentLoading(object? sender, CoreWebView2ContentLoadingEventArgs e)
+    {
+        if (sender is not CoreWebView2 core || !ReferenceEquals(core, _coreWebView))
+            return;
+
+        // A same-URL reload can commit a new document without a SourceChanged event.
+        if (!_documentVersionAdvancedBySourceChange)
+            _documentVersion++;
+        _documentVersionAdvancedBySourceChange = false;
+        if (_initialDocumentLoad is { } initialLoad && initialLoad.NavigationId == e.NavigationId)
+            initialLoad.HasCommittedDocument = true;
+        if (_rendererNavigationId == e.NavigationId)
+            _rendererContentNavigationId = e.NavigationId;
+        if (TryCreateUri(core.Source) is { IsAbsoluteUri: true } source &&
+            _navigationReplayState.TryUpdateCommitted(e.NavigationId, source))
+            UpdateCurrentNavigationSource(source);
+    }
+
+    private void OnDocumentLoaded(object? sender, CoreWebView2DOMContentLoadedEventArgs e)
+    {
+        if (!ReferenceEquals(sender, _coreWebView))
+            return;
+
+        if (_initialDocumentLoad?.NavigationId == e.NavigationId)
+            _initialDocumentLoad = null;
+        RestoreRendererOperations(e.NavigationId);
+        if (_tabDocumentNavigationId == e.NavigationId)
+            FinishTabNavigation(documentReady: true);
     }
 
     private void OnNavigationCompleted(object? sender, CoreWebView2NavigationCompletedEventArgs e)
     {
+        if (sender is not CoreWebView2 core || !ReferenceEquals(core, _coreWebView))
+            return;
+
         SyncNavigationSnapshotFromRuntime(updatePendingNavigation: false);
         _navigationReplayState.CompleteNavigation(e.NavigationId, _currentUrl);
-        if (_suppressNextSameUrlNavigationCompletion)
+        if (_initialDocumentLoad is { } initialLoad && initialLoad.NavigationId == e.NavigationId)
         {
-            _suppressNextSameUrlNavigationCompletion = false;
-            return;
+            if (e.IsSuccess)
+                _initialDocumentLoad = null;
+            initialLoad.NavigationId = null;
         }
+        if (_tabDocumentNavigationId == e.NavigationId)
+            FinishTabNavigation(documentReady: e.IsSuccess);
+        if (_suppressedReparentNavigations?.Remove(e.NavigationId) == true)
+            return;
 
         var uri = _currentUrl ?? TryCreateUri(_coreWebView?.Source);
+        if (e.IsSuccess && _rendererContentNavigationId == e.NavigationId)
+            RestoreRendererOperations(e.NavigationId);
+        else
+            ResumeRendererReload(core, e.NavigationId);
         var statusCode = e.IsSuccess ? TryConvertHttpStatusCode(e.HttpStatusCode) : null;
         var error = e.IsSuccess ? null : e.WebErrorStatus.ToString();
         NavigationCompleted?.Invoke(this, new NativeWebViewNavigationCompletedEventArgs(uri, e.IsSuccess, statusCode, error));
+    }
+
+    private void FinishTabNavigation(bool documentReady)
+    {
+        _tabDocumentNavigationId = null;
+        _tabDocumentReady = documentReady;
+        NotifyTabFocusReady();
+    }
+
+    private void NotifyTabFocusReady()
+    {
+        if (IsRuntimeReady() && CanMoveTabFocusIntoDocument)
+            TabFocusReady?.Invoke(this, EventArgs.Empty);
     }
 
     private void OnFaviconChanged(object? sender, object? e)
@@ -1663,6 +2249,16 @@ public sealed class WindowsNativeWebViewBackend
         Uri? Uri,
         int Version,
         bool IsRuntimeReady);
+
+    private sealed class InitialDocumentLoad(Uri? originalSource)
+    {
+        public Uri? RequestedUri { get; set; }
+        public ulong? NavigationId { get; set; }
+        public bool HasCommittedDocument { get; set; }
+
+        public bool IsOriginalDocument(Uri uri) => !HasCommittedDocument &&
+            TabRequestMatches(uri, originalSource, UriComponents.AbsoluteUri & ~UriComponents.Fragment);
+    }
 
     private void OnStatusBarTextChanged(object? sender, object e)
     {
@@ -1683,32 +2279,33 @@ public sealed class WindowsNativeWebViewBackend
 
     private void SuppressTransientSameUrlNavigation()
     {
+        if (!IsRuntimeReady())
+            return;
+
         // WebView2 can emit a same-URL navigation while a preserved HWND is reparented.
         // Treat that as native-host churn, not page navigation.
         _suppressSameUrlNavigationUntilUtc = DateTimeOffset.UtcNow.Add(TransientReparentNavigationSuppressionWindow);
     }
 
-    private bool ShouldSuppressTransientSameUrlNavigation(Uri? uri, bool isRedirected)
+    private void ReloadRuntime(CoreWebView2 core)
     {
-        if (isRedirected ||
-            uri is null ||
-            _currentUrl is null ||
-            DateTimeOffset.UtcNow > _suppressSameUrlNavigationUntilUtc)
+        _suppressSameUrlNavigationUntilUtc = default;
+        core.Reload();
+    }
+
+    private bool ShouldSuppressTransientSameUrlNavigation(CoreWebView2 core, Uri? uri, CoreWebView2NavigationStartingEventArgs navigation)
+    {
+        // WebView2 marks host API navigations as user initiated, even without a user gesture.
+        if (DateTimeOffset.UtcNow > _suppressSameUrlNavigationUntilUtc || uri is not { IsAbsoluteUri: true } ||
+            navigation.IsRedirected || navigation.IsUserInitiated)
         {
             return false;
         }
 
-        return string.Equals(
-            NormalizeNavigationComparisonUri(uri),
-            NormalizeNavigationComparisonUri(_currentUrl),
-            StringComparison.OrdinalIgnoreCase);
-    }
-
-    private static string NormalizeNavigationComparisonUri(Uri uri)
-    {
-        return uri.IsAbsoluteUri
-            ? uri.AbsoluteUri
-            : uri.ToString();
+        // The managed URL may already contain the next requested page.
+        return TryCreateUri(core.Source) is { IsAbsoluteUri: true } source &&
+            string.Equals(uri.AbsoluteUri, source.AbsoluteUri,
+                uri.IsFile && source.IsFile ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
     }
 
     private void OnWebMessageReceived(object? sender, CoreWebView2WebMessageReceivedEventArgs e)
@@ -1739,7 +2336,13 @@ public sealed class WindowsNativeWebViewBackend
 
     private void OnDownloadStarting(object? sender, CoreWebView2DownloadStartingEventArgs e)
     {
-        _ = sender;
+        if (sender is not CoreWebView2 core || _controllerLifetime is not { } lifetime)
+            return;
+
+        var isPageDownload = ReferenceEquals(core, _coreWebView);
+        var host = _downloadTracker.ProgrammaticHost;
+        if (!isPageDownload && !ReferenceEquals(core, host?.Core))
+            return;
 
         var operation = e.DownloadOperation;
         if (operation is null)
@@ -1748,149 +2351,165 @@ public sealed class WindowsNativeWebViewBackend
             return;
         }
 
+        var uri = TryCreateUri(operation.Uri);
+        var isRetry = operation.InterruptReason != CoreWebView2DownloadInterruptReason.None;
+        var pendingRequest = isRetry || isPageDownload ? null : host!.Pending?.ClaimAttachment(uri);
+        if (!isPageDownload && !isRetry && pendingRequest is null)
+        {
+            e.Cancel = true;
+            return;
+        }
+
         var deferral = e.GetDeferral();
+        var browserProcessId = isPageDownload ? _browserProcessId : host!.BrowserProcessId;
+        var controllerToken = lifetime.Token;
         var synchronizationContext = SynchronizationContext.Current;
         if (synchronizationContext is not null)
         {
             synchronizationContext.Post(
-                async state =>
+                static async state =>
                 {
-                    var (backend, args, downloadOperation, nativeDeferral) =
-                        ((WindowsNativeWebViewBackend, CoreWebView2DownloadStartingEventArgs, CoreWebView2DownloadOperation, CoreWebView2Deferral))state!;
-                    await backend.ProcessDownloadStartingAsync(args, downloadOperation, nativeDeferral).ConfigureAwait(true);
+                    var (backend, args, downloadOperation, nativeDeferral, downloadCore, processId, downloadUri, retry, request, token) =
+                        ((WindowsNativeWebViewBackend, CoreWebView2DownloadStartingEventArgs, CoreWebView2DownloadOperation,
+                            CoreWebView2Deferral, CoreWebView2, uint, Uri?, bool, PendingProgrammaticDownload?, CancellationToken))state!;
+                    await backend.ProcessDownloadStartingAsync(args, downloadOperation, nativeDeferral, downloadCore, processId,
+                        downloadUri, retry, request, token).ConfigureAwait(true);
                 },
-                (this, e, operation, deferral));
+                (this, e, operation, deferral, core, browserProcessId, uri, isRetry, pendingRequest, controllerToken));
             return;
         }
 
-        _ = ProcessDownloadStartingAsync(e, operation, deferral);
+        _ = ProcessDownloadStartingAsync(e, operation, deferral, core, browserProcessId, uri, isRetry, pendingRequest, controllerToken);
     }
 
     private async Task ProcessDownloadStartingAsync(
         CoreWebView2DownloadStartingEventArgs e,
         CoreWebView2DownloadOperation operation,
-        CoreWebView2Deferral deferral)
+        CoreWebView2Deferral deferral,
+        CoreWebView2 core,
+        uint browserProcessId,
+        Uri? downloadUri,
+        bool isRetry,
+        PendingProgrammaticDownload? pendingRequest,
+        CancellationToken controllerToken)
     {
-        NativeWebViewDownloadManager.NativeWebViewDownloadItem? item = null;
-        PendingProgrammaticDownload? pendingRequest = null;
-
+        DownloadTracker.Download? download = null;
+        var callerToken = pendingRequest?.CancellationToken ?? CancellationToken.None;
         try
         {
-            var uri = TryCreateUri(operation.Uri) ?? _currentUrl ?? new Uri("about:blank", UriKind.Relative);
-            pendingRequest = TakePendingProgrammaticDownload(uri);
+            if (isRetry)
+            {
+                // Accepted downloads can retain their controller after the owning view closes.
+                await _downloadTracker.HandleRetryAsync(operation, core, e).ConfigureAwait(true);
+                return;
+            }
+
+            controllerToken.ThrowIfCancellationRequested();
+            callerToken.ThrowIfCancellationRequested();
+            using var destinationCancellation = CancellationTokenSource.CreateLinkedTokenSource(callerToken, controllerToken);
+            var destinationToken = destinationCancellation.Token;
+            var uri = downloadUri ?? _currentUrl ?? new Uri("about:blank", UriKind.Relative);
+            var suggestedPath = e.ResultFilePath;
             var options = MergeDownloadOptions(
                 pendingRequest?.Options,
                 new NativeWebViewDownloadRequestOptions
             {
-                SuggestedFileName = TryGetFileName(e.ResultFilePath),
-                DestinationPath = e.ResultFilePath,
+                SuggestedFileName = TryGetFileName(suggestedPath),
+                DestinationPath = suggestedPath,
                 MimeType = NormalizeEmpty(operation.MimeType),
                 ContentDisposition = NormalizeEmpty(operation.ContentDisposition),
                 TotalBytesToReceive = NormalizeTotalBytes(operation.TotalBytesToReceive),
             });
 
-            var nativeOperation = new NativeWebViewDownloadNativeOperation
-            {
-                PauseAsync = cancellationToken =>
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    operation.Pause();
-                    item?.MarkPaused();
-                    return Task.FromResult(NativeWebViewDownloadActionResult.Success());
-                },
-                ResumeAsync = cancellationToken =>
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    if (!operation.CanResume)
-                    {
-                        return Task.FromResult(NativeWebViewDownloadActionResult.Unsupported("This WebView2 download cannot be resumed."));
-                    }
+            download = new DownloadTracker.Download(_downloadTracker, operation, core, browserProcessId,
+                _downloadManager, uri, options, destinationCancellation, out var starting);
+            var item = download.Item;
+            await _downloadManager.PrepareDownloadAsync(starting, destinationToken).ConfigureAwait(true);
+            destinationToken.ThrowIfCancellationRequested();
 
-                    operation.Resume();
-                    item?.MarkResumed();
-                    return Task.FromResult(NativeWebViewDownloadActionResult.Success());
-                },
-                CancelAsync = cancellationToken =>
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    operation.Cancel();
-                    item?.MarkCanceled("Download was canceled.");
-                    return Task.FromResult(NativeWebViewDownloadActionResult.Success());
-                },
-            };
-
-            var starting = await _downloadManager
-                .PrepareDownloadAsync(uri, options, nativeOperation, cancellationToken: CancellationToken.None)
-                .ConfigureAwait(true);
-            item = (NativeWebViewDownloadManager.NativeWebViewDownloadItem)starting.Item;
-            pendingRequest?.TrySetResult(item);
-
-            if (starting.Cancel || string.IsNullOrWhiteSpace(starting.DestinationPath))
+            if (starting.Cancel || item.Snapshot.State == NativeWebViewDownloadState.Canceled || string.IsNullOrWhiteSpace(starting.DestinationPath))
             {
                 e.Cancel = true;
-                item.MarkCanceled("Download was canceled before a destination was selected.");
-                return;
+                _downloadTracker.Release(download);
+                if (item.Snapshot.State != NativeWebViewDownloadState.Canceled)
+                    item.MarkCanceled("Download was canceled before a destination was selected.");
             }
-
-            e.Handled = true;
-            e.ResultFilePath = starting.DestinationPath;
-
-            AttachDownloadOperation(operation, item);
-            item.MarkStarted();
-            item.UpdateProgress(NormalizeBytesReceived(operation.BytesReceived), NormalizeTotalBytes(operation.TotalBytesToReceive));
-            UpdateDownloadState(operation, item);
-        }
-        catch (Exception ex)
-        {
-            e.Cancel = true;
-            item?.MarkFailed(ex.Message, ex.GetType().Name);
-            pendingRequest?.TrySetException(ex);
-        }
-        finally
-        {
-            deferral.Complete();
-        }
-    }
-
-    private void AttachDownloadOperation(
-        CoreWebView2DownloadOperation operation,
-        NativeWebViewDownloadManager.NativeWebViewDownloadItem item)
-    {
-        operation.BytesReceivedChanged += (_, _) =>
-            item.UpdateProgress(NormalizeBytesReceived(operation.BytesReceived), NormalizeTotalBytes(operation.TotalBytesToReceive));
-        operation.StateChanged += (_, _) => UpdateDownloadState(operation, item);
-    }
-
-    private void UpdateDownloadState(
-        CoreWebView2DownloadOperation operation,
-        NativeWebViewDownloadManager.NativeWebViewDownloadItem item)
-    {
-        item.UpdateProgress(NormalizeBytesReceived(operation.BytesReceived), NormalizeTotalBytes(operation.TotalBytesToReceive));
-
-        switch (operation.State)
-        {
-            case CoreWebView2DownloadState.InProgress:
-                item.UpdateState(NativeWebViewDownloadState.InProgress);
-                break;
-            case CoreWebView2DownloadState.Completed:
-                item.MarkCompleted();
-                break;
-            case CoreWebView2DownloadState.Interrupted:
-                var reason = operation.InterruptReason.ToString();
-                if (operation.InterruptReason == CoreWebView2DownloadInterruptReason.UserCanceled)
+            else
+            {
+                var nativePath = await download.PrepareNativeDestinationAsync(destinationToken).ConfigureAwait(true);
+                destinationToken.ThrowIfCancellationRequested();
+                if (nativePath is null)
                 {
-                    item.MarkCanceled(reason);
-                }
-                else if (operation.InterruptReason == CoreWebView2DownloadInterruptReason.UserPaused)
-                {
-                    item.MarkPaused();
+                    e.Cancel = true;
+                    _downloadTracker.Release(download);
+                    item.MarkFailed(DownloadDestinationExistsMessage, DownloadDestinationExistsCode);
                 }
                 else
                 {
-                    item.MarkFailed(reason, reason);
+                    e.Handled = true;
+                    e.ResultFilePath = nativePath;
+                    _downloadTracker.Track(download);
+                    destinationToken.ThrowIfCancellationRequested();
+                    callerToken.ThrowIfCancellationRequested();
+                    controllerToken.ThrowIfCancellationRequested();
+                    if (pendingRequest is not null && !pendingRequest.TryCommit())
+                        throw new OperationCanceledException(destinationToken);
+                    item.MarkStarted();
+                    download.EndDestinationSelection();
+                    if (item.Snapshot.State != NativeWebViewDownloadState.Canceled)
+                        _downloadTracker.UpdateState(operation);
+                    if (item.Snapshot.State == NativeWebViewDownloadState.Canceled)
+                    {
+                        // DownloadStarted can cancel the item while WebView2 still owns this deferral.
+                        e.Cancel = true;
+                        _downloadTracker.Release(download);
+                    }
                 }
+            }
+            pendingRequest?.TrySetResult(item);
+        }
+        catch (Exception ex)
+        {
+            var closed = controllerToken.IsCancellationRequested || IsClosedRuntimeException(ex);
+            if (download is not null)
+                _downloadTracker.Release(download);
+            try
+            {
+                e.Cancel = true;
+            }
+            catch (Exception cancelError) when (closed || IsClosedRuntimeException(cancelError))
+            {
+                // A disconnected controller can no longer accept the cancellation.
+            }
 
-                break;
+            var unfinishedItem = download is { IsTerminal: false } ? download.Item : null;
+            if (ex is OperationCanceledException && callerToken.IsCancellationRequested)
+            {
+                pendingRequest?.TrySetCanceled(callerToken);
+                unfinishedItem?.MarkCanceled("Download was canceled before it started.");
+            }
+            else if (!closed && ex is OperationCanceledException && download?.Item.Snapshot.State == NativeWebViewDownloadState.Canceled)
+            {
+                pendingRequest?.TrySetResult(download.Item);
+            }
+            else
+            {
+                var failure = closed ? new InvalidOperationException(ClosedDownloadMessage, ex) : ex;
+                pendingRequest?.TrySetException(failure);
+                unfinishedItem?.MarkFailed(failure.Message, closed ? "controller-closed" : ex.GetType().Name);
+            }
+        }
+        finally
+        {
+            download?.EndDestinationSelection();
+            try
+            {
+                deferral.Complete();
+            }
+            catch (Exception ex) when (controllerToken.IsCancellationRequested || IsClosedRuntimeException(ex))
+            {
+                // The deferral belonged to the closed controller.
+            }
         }
     }
 
@@ -1920,8 +2539,6 @@ public sealed class WindowsNativeWebViewBackend
 
     private void OnContextMenuRequested(object? sender, CoreWebView2ContextMenuRequestedEventArgs e)
     {
-        AddDownloadLinkContextMenuItem(e);
-
         NativeWebViewContextMenuTarget? target = null;
         if (e.ContextMenuTarget.IsEditable)
         {
@@ -2124,51 +2741,6 @@ public sealed class WindowsNativeWebViewBackend
         _frames.Remove(frame);
     }
 
-    private void AddDownloadLinkContextMenuItem(CoreWebView2ContextMenuRequestedEventArgs e)
-    {
-        if (_environment is null ||
-            e.ContextMenuTarget.HasLinkUri is not true ||
-            !Uri.TryCreate(e.ContextMenuTarget.LinkUri, UriKind.Absolute, out var uri))
-        {
-            return;
-        }
-
-        var item = _environment.CreateContextMenuItem(
-            "Save Link As...",
-            iconStream: null,
-            CoreWebView2ContextMenuItemKind.Command);
-
-        item.CustomItemSelected += async (_, _) =>
-        {
-            try
-            {
-                await _downloadManager.StartDownloadAsync(uri).ConfigureAwait(true);
-            }
-            catch
-            {
-                // The download manager reports unsupported or failed downloads through its queue.
-            }
-        };
-
-        RemoveDefaultDownloadContextMenuItems(e.MenuItems);
-        e.MenuItems.Insert(0, item);
-    }
-
-    private static void RemoveDefaultDownloadContextMenuItems(IList<CoreWebView2ContextMenuItem> menuItems)
-    {
-        for (var i = menuItems.Count - 1; i >= 0; i--)
-        {
-            var item = menuItems[i];
-            if (IsDefaultDownloadContextMenuItem(item))
-            {
-                menuItems.RemoveAt(i);
-            }
-        }
-    }
-
-    private static bool IsDefaultDownloadContextMenuItem(CoreWebView2ContextMenuItem item) =>
-        item.Name is "saveLinkAs" or "saveImageAs" or "saveAudioAs" or "saveVideoAs";
-
     private void OnWindowCloseRequested(object? sender, object e)
     {
         DestroyRequested?.Invoke(this, new NativeWebViewDestroyRequestedEventArgs("WindowCloseRequested"));
@@ -2176,9 +2748,7 @@ public sealed class WindowsNativeWebViewBackend
 
     private void OnWebResourceRequested(object? sender, CoreWebView2WebResourceRequestedEventArgs e)
     {
-        var forwarded = new NativeWebViewResourceRequestedEventArgs(
-            TryCreateUri(e.Request.Uri),
-            e.Request.Method);
+        var forwarded = new NativeWebViewResourceRequestedEventArgs(TryCreateUri(e.Request.Uri), e.Request.Method);
 
         WebResourceRequested?.Invoke(this, forwarded);
         if (!forwarded.Handled || _environment is null)
@@ -2315,14 +2885,16 @@ public sealed class WindowsNativeWebViewBackend
 
     private static async Task<CoreWebView2Controller> CreateRuntimeControllerAsync(
         CoreWebView2Environment environment,
-        IntPtr childWindowHandle,
+        nint parentWindow,
         NativeWebViewControllerOptions? options,
-        CancellationToken cancellationToken)
+        bool useComposition,
+        CancellationToken cancellationToken,
+        bool allowOptionsFallback = true)
     {
         if (!RequiresRuntimeControllerOptions(options))
         {
             return await CreateRuntimeControllerWithRetryAsync(
-                    () => environment.CreateCoreWebView2ControllerAsync(childWindowHandle),
+                    () => CreateControllerAsync(controllerOptions: null),
                     cancellationToken)
                 .ConfigureAwait(true);
         }
@@ -2331,16 +2903,16 @@ public sealed class WindowsNativeWebViewBackend
         {
             var controllerOptions = CreateRuntimeControllerOptions(environment, options!);
             return await CreateRuntimeControllerWithRetryAsync(
-                    () => environment.CreateCoreWebView2ControllerAsync(childWindowHandle, controllerOptions),
+                    () => CreateControllerAsync(controllerOptions),
                     cancellationToken)
                 .ConfigureAwait(true);
         }
-        catch (Exception ex) when (ShouldRetryControllerCreationWithoutOptions(options, ex))
+        catch (Exception ex) when (allowOptionsFallback && ShouldRetryControllerCreationWithoutOptions(options, ex))
         {
             try
             {
                 return await CreateRuntimeControllerWithRetryAsync(
-                        () => environment.CreateCoreWebView2ControllerAsync(childWindowHandle),
+                        () => CreateControllerAsync(controllerOptions: null),
                         cancellationToken)
                     .ConfigureAwait(true);
             }
@@ -2349,6 +2921,20 @@ public sealed class WindowsNativeWebViewBackend
                 AttachControllerOptionsFallbackExceptionContext(retryException, ex);
                 throw;
             }
+        }
+
+        async Task<CoreWebView2Controller> CreateControllerAsync(CoreWebView2ControllerOptions? controllerOptions)
+        {
+            if (useComposition)
+            {
+                return controllerOptions is null
+                    ? await environment.CreateCoreWebView2CompositionControllerAsync(parentWindow).ConfigureAwait(true)
+                    : await environment.CreateCoreWebView2CompositionControllerAsync(parentWindow, controllerOptions).ConfigureAwait(true);
+            }
+
+            return controllerOptions is null
+                ? await environment.CreateCoreWebView2ControllerAsync(parentWindow).ConfigureAwait(true)
+                : await environment.CreateCoreWebView2ControllerAsync(parentWindow, controllerOptions).ConfigureAwait(true);
         }
     }
 
@@ -2436,20 +3022,16 @@ public sealed class WindowsNativeWebViewBackend
     }
 
     private async Task<NativeWebViewFavicon?> GetRuntimeFaviconAsync(
+        CoreWebView2 core,
         Uri? faviconUri,
         NativeWebViewFaviconFormat format,
         CancellationToken cancellationToken)
     {
-        if (_coreWebView is null)
-        {
-            return null;
-        }
-
         var imageFormat = format == NativeWebViewFaviconFormat.Jpeg
             ? CoreWebView2FaviconImageFormat.Jpeg
             : CoreWebView2FaviconImageFormat.Png;
 
-        using var stream = await _coreWebView.GetFaviconAsync(imageFormat).ConfigureAwait(true);
+        using var stream = await core.GetFaviconAsync(imageFormat).ConfigureAwait(true);
         cancellationToken.ThrowIfCancellationRequested();
         if (stream is null)
         {
@@ -2478,87 +3060,6 @@ public sealed class WindowsNativeWebViewBackend
         }
     }
 
-    private async Task<INativeWebViewDownloadItem> StartDownloadAsyncCore(
-        Uri uri,
-        NativeWebViewDownloadRequestOptions? options,
-        CancellationToken cancellationToken)
-    {
-        ArgumentNullException.ThrowIfNull(uri);
-        cancellationToken.ThrowIfCancellationRequested();
-        if (!OperatingSystem.IsWindows())
-        {
-            throw new PlatformNotSupportedException("Programmatic downloads are only supported by this backend on Windows.");
-        }
-
-        await EnsureRuntimeInitializedAsync(cancellationToken).ConfigureAwait(true);
-        cancellationToken.ThrowIfCancellationRequested();
-
-        await _programmaticDownloadGate.WaitAsync(cancellationToken).ConfigureAwait(true);
-        try
-        {
-            var pending = new PendingProgrammaticDownload(uri, options);
-            using var registration = cancellationToken.Register(static state =>
-                ((PendingProgrammaticDownload)state!).TrySetCanceled(), pending);
-
-            lock (_pendingDownloadGate)
-            {
-                _pendingProgrammaticDownloads.Add(pending);
-            }
-
-            Navigate(uri);
-
-            try
-            {
-                return await pending.Task.ConfigureAwait(true);
-            }
-            finally
-            {
-                RemovePendingProgrammaticDownload(pending);
-            }
-        }
-        finally
-        {
-            _programmaticDownloadGate.Release();
-        }
-    }
-
-    private PendingProgrammaticDownload? TakePendingProgrammaticDownload(Uri uri)
-    {
-        lock (_pendingDownloadGate)
-        {
-            for (var i = 0; i < _pendingProgrammaticDownloads.Count; i++)
-            {
-                var pending = _pendingProgrammaticDownloads[i];
-                if (!UriEquals(pending.Uri, uri))
-                {
-                    continue;
-                }
-
-                _pendingProgrammaticDownloads.RemoveAt(i);
-                return pending;
-            }
-
-            if (_pendingProgrammaticDownloads.Count == 1)
-            {
-                // WebView2 reports the final response URI here, so redirected programmatic downloads
-                // may no longer match the originally requested URI.
-                var pending = _pendingProgrammaticDownloads[0];
-                _pendingProgrammaticDownloads.RemoveAt(0);
-                return pending;
-            }
-        }
-
-        return null;
-    }
-
-    private void RemovePendingProgrammaticDownload(PendingProgrammaticDownload pending)
-    {
-        lock (_pendingDownloadGate)
-        {
-            _pendingProgrammaticDownloads.Remove(pending);
-        }
-    }
-
     private static NativeWebViewDownloadRequestOptions MergeDownloadOptions(
         NativeWebViewDownloadRequestOptions? preferred,
         NativeWebViewDownloadRequestOptions fallback)
@@ -2578,9 +3079,6 @@ public sealed class WindowsNativeWebViewBackend
             TotalBytesToReceive = preferred.TotalBytesToReceive ?? fallback.TotalBytesToReceive,
         };
     }
-
-    private static bool UriEquals(Uri left, Uri right) =>
-        string.Equals(left.AbsoluteUri, right.AbsoluteUri, StringComparison.OrdinalIgnoreCase);
 
     private static string? TryGetFileName(string? path)
     {
@@ -2613,6 +3111,26 @@ public sealed class WindowsNativeWebViewBackend
             : Path.GetFullPath(path);
     }
 
+    internal static Uri NormalizeRuntimeNavigationUri(Uri uri)
+    {
+        if (!uri.IsAbsoluteUri)
+            throw new ArgumentException("WebView2 requires an absolute navigation URL.", nameof(uri));
+
+        // Match the URL WebView2 reports in its navigation events.
+        var host = uri.Host;
+        if (uri.IsFile && host == "localhost")
+            return new UriBuilder(uri) { Host = string.Empty }.Uri;
+        if (uri.Scheme is not ("http" or "https"))
+            return uri;
+
+        var canonicalHost = uri.HostNameType == UriHostNameType.Dns ? uri.IdnHost : host;
+        var query = uri.Query;
+        var canonicalQuery = query.Replace("'", "%27", StringComparison.Ordinal);
+        return canonicalHost == host && canonicalQuery == query
+            ? uri
+            : new UriBuilder(uri) { Host = canonicalHost, Query = canonicalQuery }.Uri;
+    }
+
     private static Uri? TryCreateUri(string? value)
     {
         if (string.IsNullOrWhiteSpace(value))
@@ -2630,33 +3148,6 @@ public sealed class WindowsNativeWebViewBackend
         return statusCode is >= int.MinValue and <= int.MaxValue
             ? (int)statusCode
             : null;
-    }
-
-    private sealed class PendingProgrammaticDownload
-    {
-        private readonly TaskCompletionSource<INativeWebViewDownloadItem> _completion =
-            new(TaskCreationOptions.RunContinuationsAsynchronously);
-
-        public PendingProgrammaticDownload(Uri uri, NativeWebViewDownloadRequestOptions? options)
-        {
-            Uri = uri;
-            Options = options;
-        }
-
-        public Uri Uri { get; }
-
-        public NativeWebViewDownloadRequestOptions? Options { get; }
-
-        public Task<INativeWebViewDownloadItem> Task => _completion.Task;
-
-        public void TrySetResult(INativeWebViewDownloadItem item) =>
-            _completion.TrySetResult(item);
-
-        public void TrySetException(Exception exception) =>
-            _completion.TrySetException(exception);
-
-        public void TrySetCanceled() =>
-            _completion.TrySetCanceled();
     }
 
     private static void ReleaseComHandle(ref nint handle)
@@ -2732,6 +3223,8 @@ public sealed class WindowsNativeWebViewBackend
 
     private static class Win32
     {
+        internal const uint RootAncestor = 2;
+
         public const int CursorIdcArrow = 32512;
         public const int ErrorClassAlreadyExists = 1410;
         public const string ChildWindowClassName = "NativeWebView.WebView2HostWindow";
@@ -2754,6 +3247,8 @@ public sealed class WindowsNativeWebViewBackend
         {
             public const uint WM_SIZE = 0x0005;
             public const uint WM_SETFOCUS = 0x0007;
+            public const uint WM_TIMER = 0x0113;
+            public const uint CloseRetainedDownloadController = 0x8000;
         }
 
         internal static class ShowWindowCommand
@@ -2846,6 +3341,15 @@ public sealed class WindowsNativeWebViewBackend
         [DllImport("user32.dll", SetLastError = true)]
         internal static extern bool IsWindow(IntPtr hWnd);
 
+        [DllImport("user32.dll", ExactSpelling = true)]
+        internal static extern nint GetAncestor(nint window, uint flags);
+
+        [DllImport("user32.dll", ExactSpelling = true)]
+        internal static extern nint GetFocus();
+
+        [DllImport("user32.dll", ExactSpelling = true)]
+        internal static extern nint SetFocus(nint window);
+
         [DllImport("user32.dll", SetLastError = true)]
         internal static extern IntPtr LoadCursor(IntPtr hInstance, int lpCursorName);
 
@@ -2854,6 +3358,17 @@ public sealed class WindowsNativeWebViewBackend
 
         [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW", SetLastError = true)]
         internal static extern IntPtr GetWindowLongPtr(IntPtr hWnd, int nIndex);
+
+        [DllImport("user32.dll", ExactSpelling = true)]
+        internal static extern nuint SetTimer(nint window, nuint id, uint interval, nint callback);
+
+        [DllImport("user32.dll", ExactSpelling = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        internal static extern bool KillTimer(nint window, nuint id);
+
+        [DllImport("user32.dll", EntryPoint = "PostMessageW", ExactSpelling = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        internal static extern bool PostMessage(nint window, uint message, nint wParam, nint lParam);
 
         [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW", SetLastError = true)]
         internal static extern IntPtr SetWindowLongPtr(IntPtr hWnd, int nIndex, IntPtr dwNewLong);

@@ -32,7 +32,7 @@ End-user installs are typically `NativeWebView` plus the platform package for th
 - `NativeWebDialog` facade for dialog and popup browser workflows.
 - `WebAuthenticationBroker` facade for OAuth and interactive sign-in.
 - Platform backends for Windows, macOS, Linux, iOS, Android, and Browser.
-- Optional airspace-mitigation modes: `Embedded`, `GpuSurface`, and `Offscreen`.
+- Native `Embedded` rendering and `Composited` rendering for Avalonia overlays on supported backends.
 - One-shot PNG snapshots of the visible embedded viewport on Windows, Linux, and macOS.
 - Native hover/status text on Windows and Linux, independent of the engine's native status-bar visibility.
 - Diagnostics, capability reporting, render-frame export, integrity metadata, and smoke-testable sample apps.
@@ -102,7 +102,8 @@ webView.InstanceConfiguration.DocumentStartScripts.Add(
         "globalThis.applicationBridgeReady = true;",
         NativeWebViewScriptFrameScope.MainFrame));
 await webView.InitializeAsync();
-webView.RenderMode = NativeWebViewRenderMode.GpuSurface;
+if (webView.SupportsRenderMode(NativeWebViewRenderMode.Composited))
+    webView.RenderMode = NativeWebViewRenderMode.Composited;
 webView.RenderFramesPerSecond = 30;
 webView.Navigate("https://example.com");
 ```
@@ -122,8 +123,8 @@ Exact `UserDataFolder`/`CacheFolder`/`CookieDataFolder`/`SessionDataFolder` beha
 ## Rendering Modes
 
 - `Embedded` keeps the native child view hosted directly for maximum fidelity.
-- `GpuSurface` captures frames into a reusable Avalonia-backed surface.
-- `Offscreen` captures frames offscreen for fully managed composition paths.
+- `Composited` draws live browser content inside the Avalonia visual tree. In a Windows-targeted build, Windows automatically uses a zero-copy ANGLE/Skia GPU texture path when available and falls back automatically to Avalonia `ICompositionGpuInterop` shared D3D11 textures, running uncapped at the display refresh rate by default (`CompositedFrameRateLimit = null`). macOS uses a reusable bitmap.
+- `GpuSurface` and `Offscreen` retain their existing enum values for compatibility. Use `Composited` for new code.
 
 Useful runtime APIs:
 
@@ -145,16 +146,24 @@ Render sidecar metadata includes `FrameId`, `CapturedAtUtc`, `RenderMode`, `Orig
 
 ## Samples
 
-Run the desktop feature explorer:
+Run the desktop feature explorer on Windows:
 
 ```bash
-dotnet run --project samples/NativeWebView.Sample.Desktop/NativeWebView.Sample.Desktop.csproj -c Debug --framework net11.0
+dotnet run --project samples/NativeWebView.Sample.Desktop -c Release -f net11.0-windows10.0.19041.0
 ```
+
+Run it on macOS or Linux:
+
+```powershell
+dotnet run --project samples/NativeWebView.Sample.Desktop -c Release -f net11.0
+```
+
+The sample offers mode switching, video tests, an Avalonia overlay, and a live compositor update rate. See the [desktop sample guide](site/articles/getting-started/sample-feature-explorer.md).
 
 Run the deterministic smoke matrix used by CI:
 
 ```bash
-dotnet run --project samples/NativeWebView.Sample.Desktop/NativeWebView.Sample.Desktop.csproj -c Debug --framework net11.0 -- --smoke
+./scripts/run-desktop-sample-smoke.sh --configuration Debug
 ```
 
 ## Diagnostics and Release Validation

@@ -40,12 +40,16 @@ public class NativeWebView : NativeControlHost, IDisposable
     private readonly NativeWebViewInstance _instance;
     private readonly bool _ownsInstance;
     private readonly NativeWebViewController _controller;
+    private readonly INativeWebViewTabNavigation? _tabNavigation;
     private readonly NativeWebViewRenderStatisticsTracker _renderStatisticsTracker = new();
     private static long s_nextPresenterId;
 
     private MacOSNativeWebViewHost? _macOSHost;
+    private INativeWebViewCompositedPresenter? _compositedPresenter;
     private readonly long _presenterId = Interlocked.Increment(ref s_nextPresenterId);
     private int _nativeLayoutRefreshVersion;
+    private int _windowsTabFocusVersion;
+    private (NativeWebViewFocusMoveDirection Direction, bool WaitForDocument)? _pendingWindowsTabFocus;
     private bool _macOSHostEventForwardersAttached;
     private bool _isDisposed;
     private DispatcherTimer? _framePump;
@@ -93,6 +97,9 @@ public class NativeWebView : NativeControlHost, IDisposable
     public static readonly StyledProperty<int> RenderFramesPerSecondProperty =
         AvaloniaProperty.Register<NativeWebView, int>(nameof(RenderFramesPerSecond), DefaultRenderFramesPerSecond);
 
+    public static readonly StyledProperty<int?> CompositedFrameRateLimitProperty =
+        AvaloniaProperty.Register<NativeWebView, int?>(nameof(CompositedFrameRateLimit), validate: static value => value is null or > 0);
+
     public NativeWebView()
         : this(new NativeWebViewInstance(), ownsInstance: true)
     {
@@ -123,6 +130,8 @@ public class NativeWebView : NativeControlHost, IDisposable
         _instance = instance ?? throw new ArgumentNullException(nameof(instance));
         _ownsInstance = ownsInstance;
         _controller = _instance.Controller;
+        if (!_instance.IsDisposed && _controller.TryGetBackend<INativeWebViewTabNavigation>(out var tabNavigation))
+            _tabNavigation = tabNavigation;
         _lastZoomFactor = _controller.ZoomFactor;
         _macOSHost = _instance.MacOSHost;
         Focusable = true;
@@ -158,11 +167,27 @@ public class NativeWebView : NativeControlHost, IDisposable
         set => SetValue(RenderFramesPerSecondProperty, value);
     }
 
+    /// <summary>Gets or sets the optional Windows Composited presentation rate limit in frames per second.</summary>
+    /// <remarks>A null value uses the default Windows presentation rate.</remarks>
+    public int? CompositedFrameRateLimit
+    {
+        get => GetValue(CompositedFrameRateLimitProperty);
+        set => SetValue(CompositedFrameRateLimitProperty, value);
+    }
+
     public bool IsUsingSyntheticFrameSource => _isUsingSyntheticFrameSource;
 
     public string? RenderDiagnosticsMessage => _renderDiagnosticsMessage;
 
     public NativeWebViewRenderStatistics RenderStatistics => _renderStatisticsTracker.CreateSnapshot();
+
+    internal NativeWebViewRenderStatisticsTracker RenderStatisticsTracker => _renderStatisticsTracker;
+
+    /// <summary>Gets the frame transport used by the active composited presenter.</summary>
+    public NativeWebViewFrameTransport FrameTransport =>
+        _compositedPresenter?.IsComposited == true ? NativeWebViewFrameTransport.SharedGpuTexture :
+        RenderMode != NativeWebViewRenderMode.Embedded && _macOSHost is not null && !_isMacOsCompositedPassthroughActive
+            ? NativeWebViewFrameTransport.CpuBitmap : NativeWebViewFrameTransport.None;
 
     public bool? MacOsCompositedPassthroughOverride => _macOsCompositedPassthroughOverride;
 
@@ -394,6 +419,13 @@ public class NativeWebView : NativeControlHost, IDisposable
             return Features.Supports(NativeWebViewFeature.EmbeddedView);
         }
 
+        if (renderMode == NativeWebViewRenderMode.Composited)
+        {
+            return Features.Supports(NativeWebViewFeature.CompositedRendering) &&
+                (Platform == NativeWebViewPlatform.MacOS && OperatingSystem.IsMacOS() ||
+                 _compositedPresenter?.IsSupported == true);
+        }
+
         if (renderMode == NativeWebViewRenderMode.GpuSurface &&
             !Features.Supports(NativeWebViewFeature.GpuSurfaceRendering))
         {
@@ -431,7 +463,7 @@ public class NativeWebView : NativeControlHost, IDisposable
         return await CaptureAndRenderFrameAsync(cancellationToken).ConfigureAwait(true);
     }
 
-    /// <summary>Captures the visible viewport of an initialized embedded native WebView as PNG data.</summary>
+    /// <summary>Captures the visible viewport of an initialized native WebView as PNG data.</summary>
     /// <remarks>
     /// This operation is best-effort and returns <see langword="null"/> when the platform does not support
     /// embedded snapshots, the control is uninitialized, or a native capture is temporarily unavailable or fails.
@@ -571,6 +603,11 @@ public class NativeWebView : NativeControlHost, IDisposable
         _controller.FaviconChanged += ForwardFaviconChanged;
         _controller.StatusTextChanged += ForwardStatusTextChanged;
         _controller.ZoomFactorChanged += ForwardZoomFactorChanged;
+        if (_tabNavigation is not null)
+        {
+            _tabNavigation.TabFocusRequested += OnNativeTabFocusRequested;
+            _tabNavigation.TabFocusReady += OnNativeTabFocusReady;
+        }
     }
 
     private void DetachControllerEventForwarders()
@@ -600,6 +637,11 @@ public class NativeWebView : NativeControlHost, IDisposable
         _controller.FaviconChanged -= ForwardFaviconChanged;
         _controller.StatusTextChanged -= ForwardStatusTextChanged;
         _controller.ZoomFactorChanged -= ForwardZoomFactorChanged;
+        if (_tabNavigation is not null)
+        {
+            _tabNavigation.TabFocusRequested -= OnNativeTabFocusRequested;
+            _tabNavigation.TabFocusReady -= OnNativeTabFocusReady;
+        }
     }
 
     private void AttachMacOSHostEventForwarders()
@@ -1126,6 +1168,12 @@ public class NativeWebView : NativeControlHost, IDisposable
 
     public override void Render(DrawingContext context)
     {
+        if (_compositedPresenter?.IsComposited == true)
+        {
+            context.DrawRectangle(Brushes.Transparent, null, new Rect(Bounds.Size));
+            return;
+        }
+
         if (RenderMode == NativeWebViewRenderMode.Embedded)
         {
             base.Render(context);
@@ -1133,7 +1181,7 @@ public class NativeWebView : NativeControlHost, IDisposable
         }
 
         var destinationRect = new Rect(Bounds.Size);
-        var surface = RenderMode == NativeWebViewRenderMode.GpuSurface
+        var surface = RenderMode is NativeWebViewRenderMode.GpuSurface or NativeWebViewRenderMode.Composited
             ? _gpuSurfaceBitmap ?? _offscreenBitmap
             : _offscreenBitmap ?? _gpuSurfaceBitmap;
 
@@ -1276,6 +1324,9 @@ public class NativeWebView : NativeControlHost, IDisposable
 
     protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
     {
+        if (!_isDisposed && _controller.TryGetBackend<INativeWebViewCompositedBackend>(out var compositionBackend))
+            _compositedPresenter = compositionBackend.CreateCompositedPresenter(this);
+        // The native attachment can start backend initialization immediately.
         base.OnAttachedToVisualTree(e);
         _isAttached = true;
         ApplyRenderModeState(forceRefresh: true);
@@ -1286,7 +1337,81 @@ public class NativeWebView : NativeControlHost, IDisposable
     {
         base.OnDetachedFromVisualTree(e);
         _isAttached = false;
+        _pendingWindowsTabFocus = null;
         StopFramePump();
+        _compositedPresenter?.Dispose();
+        _compositedPresenter = null;
+    }
+
+    protected override void OnGotFocus(FocusChangedEventArgs e)
+    {
+        base.OnGotFocus(e);
+
+        if (!CanForwardWindowsTabFocus || !ReferenceEquals(e.Source, this))
+            return;
+
+        _windowsTabFocusVersion++;
+        _pendingWindowsTabFocus = null;
+        if (e.NavigationMethod != NavigationMethod.Tab)
+            return;
+
+        var direction = (e.KeyModifiers & KeyModifiers.Shift) != 0
+            ? NativeWebViewFocusMoveDirection.Previous
+            : NativeWebViewFocusMoveDirection.Next;
+        _pendingWindowsTabFocus = (direction, _tabNavigation is { IsTabFocusControllerReady: false });
+        PostPendingWindowsTabFocus();
+    }
+
+    protected override void OnLostFocus(FocusChangedEventArgs e)
+    {
+        base.OnLostFocus(e);
+        if (ReferenceEquals(e.Source, this))
+            _pendingWindowsTabFocus = null;
+    }
+
+    private void OnNativeTabFocusReady(object? sender, EventArgs e) => PostPendingWindowsTabFocus();
+
+    private void PostPendingWindowsTabFocus()
+    {
+        if (_pendingWindowsTabFocus is not { } request || !CanForwardWindowsTabFocus)
+            return;
+
+        var version = _windowsTabFocusVersion;
+        // Wait for Avalonia to finish changing focus before moving it to the native child window.
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (version != _windowsTabFocusVersion || _pendingWindowsTabFocus is null || !IsFocused || !CanForwardWindowsTabFocus)
+                return;
+
+            if (_tabNavigation is null)
+                _controller.MoveFocus(request.Direction);
+            else if (!_tabNavigation.TryMoveTabFocus(request.Direction, request.WaitForDocument))
+                return;
+
+            if (version == _windowsTabFocusVersion)
+                _pendingWindowsTabFocus = null;
+        }, DispatcherPriority.Input);
+    }
+
+    private bool CanForwardWindowsTabFocus => _isAttached && !_isDisposed && !_instance.IsDisposed &&
+        _instance.ActivePresenterId == _presenterId && _controller.Platform == NativeWebViewPlatform.Windows;
+
+    private void OnNativeTabFocusRequested(object? sender, NativeWebViewTabFocusRequestedEventArgs e)
+    {
+        if (e.Handled || !CanForwardWindowsTabFocus || TopLevel.GetTopLevel(this)?.FocusManager is not { } focusManager)
+            return;
+
+        var backward = e.Direction == NativeWebViewFocusMoveDirection.Previous;
+        var target = focusManager.FindNextElement(
+            backward ? NavigationDirection.Previous : NavigationDirection.Next,
+            new FindNextElementOptions { FocusedElement = this });
+        if (target is null || ReferenceEquals(target, this))
+            return;
+
+        var previous = focusManager.GetFocusedElement();
+        var moved = target.Focus(NavigationMethod.Tab, backward ? KeyModifiers.Shift : KeyModifiers.None);
+        var focused = focusManager.GetFocusedElement();
+        e.Handled = moved || (focused is not null && !ReferenceEquals(focused, this) && !ReferenceEquals(focused, previous));
     }
 
     protected override Size ArrangeOverride(Size finalSize)
@@ -1315,8 +1440,15 @@ public class NativeWebView : NativeControlHost, IDisposable
             return;
         }
 
+        if (change.Property == CompositedFrameRateLimitProperty)
+        {
+            _compositedPresenter?.Update();
+            return;
+        }
+
         if (change.Property == BoundsProperty && RenderMode != NativeWebViewRenderMode.Embedded)
         {
+            _compositedPresenter?.Update();
             RequestNativeLayoutRefresh();
             return;
         }
@@ -1385,6 +1517,8 @@ public class NativeWebView : NativeControlHost, IDisposable
         _statusTextDispatchQueue.Invalidate();
         _isDisposed = true;
         StopFramePump();
+        _compositedPresenter?.Dispose();
+        _compositedPresenter = null;
         DisposeRenderSurfaces();
 
         DetachMacOSHostEventForwarders();
@@ -1459,6 +1593,14 @@ public class NativeWebView : NativeControlHost, IDisposable
         ApplyRenderModeToNativeHost();
         UpdateMacOsCompositedPassthroughPolicy();
         _macOSHost?.UpdateLayoutForCurrentMode();
+        if (_compositedPresenter is not null)
+        {
+            StopFramePump();
+            DisposeRenderSurfaces();
+            _compositedPresenter.Update();
+            InvalidateVisual();
+            return;
+        }
 
         if (RenderMode == NativeWebViewRenderMode.Embedded)
         {
@@ -1475,6 +1617,14 @@ public class NativeWebView : NativeControlHost, IDisposable
                 InvalidateVisual();
             }
 
+            return;
+        }
+
+        if (RenderMode == NativeWebViewRenderMode.Composited && !SupportsRenderMode(RenderMode))
+        {
+            StopFramePump();
+            if (_isAttached)
+                ReportCompositionStatus($"Composited rendering is unavailable on {Platform}.");
             return;
         }
 
@@ -1515,6 +1665,12 @@ public class NativeWebView : NativeControlHost, IDisposable
             _framePump.Stop();
             _framePump.Tick -= FramePumpOnTick;
         }
+    }
+
+    internal void ReportCompositionStatus(string? message)
+    {
+        _renderDiagnosticsMessage = message;
+        InvalidateVisual();
     }
 
     private void FramePumpOnTick(object? sender, EventArgs e)
@@ -1588,12 +1744,12 @@ public class NativeWebView : NativeControlHost, IDisposable
 
     private void UpdateCapturedRenderSurface(NativeWebViewRenderFrame frame)
     {
-        if (frame.IsSynthetic && HasRetainedCompositedFrame(RenderMode))
+        if (frame.IsSynthetic && HasRetainedCompositedFrame())
         {
             return;
         }
 
-        if (RenderMode == NativeWebViewRenderMode.GpuSurface)
+        if (RenderMode is NativeWebViewRenderMode.GpuSurface or NativeWebViewRenderMode.Composited)
         {
             UpdateGpuSurfaceFrame(frame);
             if (!frame.IsSynthetic)
@@ -1611,11 +1767,9 @@ public class NativeWebView : NativeControlHost, IDisposable
         }
     }
 
-    private bool HasRetainedCompositedFrame(NativeWebViewRenderMode renderMode)
+    private bool HasRetainedCompositedFrame()
     {
-        return renderMode == NativeWebViewRenderMode.GpuSurface
-            ? _gpuSurfaceBitmap is not null || _offscreenBitmap is not null
-            : _offscreenBitmap is not null || _gpuSurfaceBitmap is not null;
+        return _gpuSurfaceBitmap is not null || _offscreenBitmap is not null;
     }
 
     private async Task<NativeWebViewRenderFrame?> CaptureFrameCoreAsync(
@@ -1629,7 +1783,8 @@ public class NativeWebView : NativeControlHost, IDisposable
             return hostFrame;
         }
 
-        if (_controller.TryGetBackend<INativeWebViewFrameSource>(out var frameSource) &&
+        if (renderMode != NativeWebViewRenderMode.Composited &&
+            _controller.TryGetBackend<INativeWebViewFrameSource>(out var frameSource) &&
             frameSource.SupportsRenderMode(renderMode))
         {
             return await frameSource.CaptureFrameAsync(renderMode, frameRequest, cancellationToken).ConfigureAwait(false);
@@ -1904,6 +2059,9 @@ public class NativeWebView : NativeControlHost, IDisposable
         {
             return _macOsCompositedPassthroughOverride.Value;
         }
+
+        if (RenderMode == NativeWebViewRenderMode.Composited)
+            return false;
 
         return IsKnownVideoHost(CurrentUrl);
     }

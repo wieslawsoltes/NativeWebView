@@ -18,9 +18,6 @@ internal static class AndroidPlatformFeatures
         NativeWebViewFeature.CommandManager |
         NativeWebViewFeature.ScriptExecution |
         NativeWebViewFeature.WebMessageChannel |
-        NativeWebViewFeature.GpuSurfaceRendering |
-        NativeWebViewFeature.OffscreenRendering |
-        NativeWebViewFeature.RenderFrameCapture |
 #if NATIVEWEBVIEW_ANDROID_RUNTIME
         NativeWebViewFeature.Favicon);
 #else

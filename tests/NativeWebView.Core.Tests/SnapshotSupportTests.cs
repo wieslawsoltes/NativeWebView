@@ -346,6 +346,103 @@ public sealed class SnapshotSupportTests
     }
 
     [Fact]
+    public void RuntimeNavigationReplayState_RecordsTheReachedSameDocumentRoute()
+    {
+        var page = new Uri("https://example.test/app");
+        var route = new Uri("https://example.test/app#current-route");
+        var state = new RuntimeNavigationReplayState();
+        state.SetRequested(page, isRuntimeReady: true);
+        state.TrackNavigationStarted(1, page, isRedirected: false);
+        Assert.True(state.CompleteNavigation(1, page));
+
+        Assert.True(state.TryUpdateSameDocumentReached(route, out var completedRequest));
+        Assert.False(completedRequest);
+        Assert.Equal(route.AbsoluteUri, state.PublishRuntimeReady().Uri?.AbsoluteUri);
+    }
+
+    [Fact]
+    public void RuntimeNavigationReplayState_CanReplayACommittedDocumentBeforeCompletion()
+    {
+        var previous = new Uri("https://example.test/previous");
+        var committed = new Uri("https://example.test/committed");
+        var loaded = new Uri("https://example.test/committed#loaded");
+        var state = new RuntimeNavigationReplayState();
+        state.TrackNavigationStarted(1, previous, isRedirected: false);
+        state.TrackNavigationStarted(2, committed, isRedirected: false);
+
+        Assert.True(state.TryUpdateCommitted(2, committed));
+        Assert.Equal(committed.AbsoluteUri, state.ReplayUri?.AbsoluteUri);
+        Assert.False(state.CompleteNavigation(1, previous));
+        Assert.True(state.CompleteNavigation(2, loaded));
+        Assert.Equal(loaded.AbsoluteUri, state.ReplayUri?.AbsoluteUri);
+    }
+
+    [Fact]
+    public void RuntimeNavigationReplayState_CommitPreservesANewerRequestAndHonorsItsRedirect()
+    {
+        var previous = new Uri("https://example.test/previous");
+        var requested = new Uri("https://example.test/requested");
+        var redirected = new Uri("https://example.test/redirected");
+        var route = new Uri("https://example.test/redirected#route");
+        var state = new RuntimeNavigationReplayState();
+        state.SetRequested(previous, isRuntimeReady: true);
+        state.TrackNavigationStarted(1, previous, isRedirected: false);
+        var request = state.SetRequested(requested, isRuntimeReady: true);
+
+        Assert.False(state.TryUpdateCommitted(1, previous));
+        Assert.True(state.IsCurrent(request, isDisposed: false, isRuntimeReady: true));
+        state.TrackNavigationStarted(2, requested, isRedirected: false);
+        state.TrackNavigationStarted(2, redirected, isRedirected: true);
+
+        Assert.True(state.TryUpdateCommitted(2, redirected));
+        Assert.False(state.IsCurrent(request, isDisposed: false, isRuntimeReady: true));
+        Assert.Equal(redirected.AbsoluteUri, state.ReplayUri?.AbsoluteUri);
+        Assert.True(state.TryUpdateSameDocumentReached(route, out _));
+        Assert.Equal(route.AbsoluteUri, state.ReplayUri?.AbsoluteUri);
+    }
+
+    [Fact]
+    public void RuntimeNavigationReplayState_SettlingARepeatedFragmentKeepsLaterSourceChanges()
+    {
+        var page = new Uri("https://example.test/app");
+        var repeated = new Uri("https://example.test/app#current");
+        var reached = new Uri("https://example.test/app#later");
+        var state = new RuntimeNavigationReplayState();
+        var older = state.SetRequested(page, isRuntimeReady: true);
+        state.TrackNavigationStarted(1, page, isRedirected: false);
+        var current = state.SetRequested(repeated, isRuntimeReady: true);
+
+        state.SettleSameDocumentRequestIfCurrent(older);
+        Assert.True(state.IsCurrent(current, isDisposed: false, isRuntimeReady: true));
+        state.SettleSameDocumentRequestIfCurrent(current);
+        Assert.False(state.IsCurrent(current, isDisposed: false, isRuntimeReady: true));
+        Assert.False(state.CompleteNavigation(1, page));
+        Assert.True(state.TryUpdateSameDocumentReached(reached, out _));
+        Assert.Equal(reached.AbsoluteUri, state.ReplayUri?.AbsoluteUri);
+    }
+
+    [Fact]
+    public void RuntimeNavigationReplayState_SettlesOnlyTheCurrentSameDocumentRequest()
+    {
+        var page = new Uri("https://example.test/app");
+        var route = new Uri("https://example.test/app#selected");
+        var state = new RuntimeNavigationReplayState();
+        state.SetRequested(page, isRuntimeReady: true);
+        state.TrackNavigationStarted(1, page, isRedirected: false);
+        var request = state.SetRequested(route, isRuntimeReady: true);
+
+        Assert.False(state.TryUpdateSameDocumentReached(new Uri("https://example.test/app#other"), out var completedRequest));
+        Assert.False(completedRequest);
+        Assert.True(state.IsCurrent(request, isDisposed: false, isRuntimeReady: true));
+
+        Assert.True(state.TryUpdateSameDocumentReached(route, out completedRequest));
+        Assert.True(completedRequest);
+        Assert.False(state.IsCurrent(request, isDisposed: false, isRuntimeReady: true));
+        Assert.False(state.CompleteNavigation(1, page));
+        Assert.Equal(route.AbsoluteUri, state.ReplayUri?.AbsoluteUri);
+    }
+
+    [Fact]
     public void RuntimeNavigationReplayState_PromotesOnlyMatchingRequestCompletion()
     {
         var requestedUri = new Uri("https://example.test/login");

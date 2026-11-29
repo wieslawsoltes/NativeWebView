@@ -21,9 +21,6 @@ internal static class LinuxPlatformFeatures
         NativeWebViewFeature.CommandManager |
         NativeWebViewFeature.ScriptExecution |
         NativeWebViewFeature.WebMessageChannel |
-        NativeWebViewFeature.GpuSurfaceRendering |
-        NativeWebViewFeature.OffscreenRendering |
-        NativeWebViewFeature.RenderFrameCapture |
         NativeWebViewFeature.ProxyConfiguration |
         NativeWebViewFeature.Favicon |
         NativeWebViewFeature.Downloads |

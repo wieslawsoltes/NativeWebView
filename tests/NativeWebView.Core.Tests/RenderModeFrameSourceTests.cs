@@ -11,12 +11,10 @@ namespace NativeWebView.Core.Tests;
 public sealed class RenderModeFrameSourceTests
 {
     [Fact]
-    public async Task AllRegisteredBackends_ExposeGpuAndOffscreenFrameSources()
+    public async Task EmbeddedOnlyBackends_DoNotAdvertiseSyntheticFramesAsLiveRendering()
     {
         var matrix = new (NativeWebViewPlatform Platform, Action<NativeWebViewBackendFactory> Register)[]
         {
-            (NativeWebViewPlatform.Windows, static factory => factory.UseNativeWebViewWindows()),
-            (NativeWebViewPlatform.MacOS, static factory => factory.UseNativeWebViewMacOS()),
             (NativeWebViewPlatform.Linux, static factory => factory.UseNativeWebViewLinux()),
             (NativeWebViewPlatform.IOS, static factory => factory.UseNativeWebViewIOS()),
             (NativeWebViewPlatform.Android, static factory => factory.UseNativeWebViewAndroid()),
@@ -32,56 +30,61 @@ public sealed class RenderModeFrameSourceTests
 
             using (backend)
             {
-                Assert.True(backend.Features.Supports(NativeWebViewFeature.RenderFrameCapture));
+                Assert.False(backend.Features.Supports(NativeWebViewFeature.RenderFrameCapture));
+                Assert.False(backend.Features.Supports(NativeWebViewFeature.CompositedRendering));
 
                 var frameSource = Assert.IsAssignableFrom<INativeWebViewFrameSource>(backend);
-                Assert.True(frameSource.SupportsRenderMode(NativeWebViewRenderMode.GpuSurface));
-                Assert.True(frameSource.SupportsRenderMode(NativeWebViewRenderMode.Offscreen));
-
                 var request = new NativeWebViewRenderFrameRequest
                 {
                     PixelWidth = 320,
                     PixelHeight = 200,
                 };
 
-                var gpuFrame = await frameSource.CaptureFrameAsync(NativeWebViewRenderMode.GpuSurface, request);
-                Assert.NotNull(gpuFrame);
-                Assert.True(gpuFrame.IsSynthetic);
-                Assert.Equal(320, gpuFrame.PixelWidth);
-                Assert.Equal(200, gpuFrame.PixelHeight);
-                Assert.True(gpuFrame.PixelData.Length >= gpuFrame.BytesPerRow * gpuFrame.PixelHeight);
-                Assert.True(gpuFrame.FrameId > 0);
-                Assert.Equal(NativeWebViewRenderMode.GpuSurface, gpuFrame.RenderMode);
-                Assert.Equal(NativeWebViewRenderFrameOrigin.SyntheticFallback, gpuFrame.Origin);
-                Assert.True(gpuFrame.CapturedAtUtc <= DateTimeOffset.UtcNow);
-
-                var offscreenFrame = await frameSource.CaptureFrameAsync(NativeWebViewRenderMode.Offscreen, request);
-                Assert.NotNull(offscreenFrame);
-                Assert.True(offscreenFrame.IsSynthetic);
-                Assert.Equal(320, offscreenFrame.PixelWidth);
-                Assert.Equal(200, offscreenFrame.PixelHeight);
-                Assert.True(offscreenFrame.PixelData.Length >= offscreenFrame.BytesPerRow * offscreenFrame.PixelHeight);
-                Assert.True(offscreenFrame.FrameId > gpuFrame.FrameId);
-                Assert.Equal(NativeWebViewRenderMode.Offscreen, offscreenFrame.RenderMode);
-                Assert.Equal(NativeWebViewRenderFrameOrigin.SyntheticFallback, offscreenFrame.Origin);
-                Assert.True(offscreenFrame.CapturedAtUtc <= DateTimeOffset.UtcNow);
+                foreach (var mode in new[] { NativeWebViewRenderMode.Composited, NativeWebViewRenderMode.GpuSurface, NativeWebViewRenderMode.Offscreen })
+                {
+                    Assert.False(frameSource.SupportsRenderMode(mode));
+                    Assert.Null(await frameSource.CaptureFrameAsync(mode, request));
+                }
             }
         }
     }
 
     [Fact]
-    public async Task FrameSource_EmbeddedModeCapture_ReturnsNull()
+    public void MacOSCompositedCapabilityComesFromTheNativePresenter()
+    {
+        var backend = new MacOSNativeWebViewBackend();
+        using var webView = new NativeWebView.Controls.NativeWebView(backend);
+
+        Assert.True(backend.Features.Supports(NativeWebViewFeature.CompositedRendering));
+        Assert.False(backend.SupportsRenderMode(NativeWebViewRenderMode.Composited));
+        Assert.Equal(OperatingSystem.IsMacOS(), webView.SupportsRenderMode(NativeWebViewRenderMode.Composited));
+        Assert.Equal(NativeWebViewFrameTransport.None, webView.FrameTransport);
+    }
+
+    [Theory]
+    [InlineData(NativeWebViewRenderMode.Embedded, NativeWebViewFeature.EmbeddedView, true)]
+    [InlineData(NativeWebViewRenderMode.GpuSurface, NativeWebViewFeature.GpuSurfaceRendering, false)]
+    [InlineData(NativeWebViewRenderMode.Offscreen, NativeWebViewFeature.OffscreenRendering, false)]
+    [InlineData(NativeWebViewRenderMode.Composited, NativeWebViewFeature.CompositedRendering, false)]
+    public async Task WindowsBackend_ReportsRenderModeSupportWithoutCompositedCapture(
+        NativeWebViewRenderMode renderMode,
+        NativeWebViewFeature feature,
+        bool supported)
     {
         var backend = new WindowsNativeWebViewBackend();
-        using (backend)
-        {
-            var frameSource = Assert.IsAssignableFrom<INativeWebViewFrameSource>(backend);
+        using var webView = new NativeWebView.Controls.NativeWebView(backend);
+        var frameSource = Assert.IsAssignableFrom<INativeWebViewFrameSource>(backend);
 
-            var frame = await frameSource.CaptureFrameAsync(
-                NativeWebViewRenderMode.Embedded,
-                new NativeWebViewRenderFrameRequest { PixelWidth = 300, PixelHeight = 180 });
+        Assert.Equal(supported, webView.Features.Supports(feature));
+        Assert.Equal(supported, webView.SupportsRenderMode(renderMode));
+        Assert.Equal(supported, frameSource.SupportsRenderMode(renderMode));
+        Assert.False(webView.Features.Supports(NativeWebViewFeature.RenderFrameCapture));
+        Assert.True(webView.Features.Supports(NativeWebViewFeature.EmbeddedSnapshotCapture));
 
-            Assert.Null(frame);
-        }
+        var frame = await frameSource.CaptureFrameAsync(
+            renderMode,
+            new NativeWebViewRenderFrameRequest { PixelWidth = 300, PixelHeight = 180 });
+
+        Assert.Null(frame);
     }
 }

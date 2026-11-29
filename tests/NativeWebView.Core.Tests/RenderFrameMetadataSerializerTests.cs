@@ -39,7 +39,13 @@ public sealed class RenderFrameMetadataSerializerTests
             lastFrameRenderMode: NativeWebViewRenderMode.Offscreen,
             lastFrameOrigin: NativeWebViewRenderFrameOrigin.SyntheticFallback,
             lastFailureMessage: null,
-            lastFailureAtUtc: null);
+            lastFailureAtUtc: null)
+        {
+            CompositedCaptureNotificationCount = 4,
+            CompositedDroppedFrameCount = 3,
+            CompositedThrottledFrameCount = 2,
+            CompositedSurfaceUpdateCount = 1,
+        };
 
         var metadata = NativeWebViewRenderFrameMetadataSerializer.Create(
             frame,
@@ -92,6 +98,12 @@ public sealed class RenderFrameMetadataSerializerTests
             Assert.Equal(9, statistics.GetProperty("CaptureAttemptCount").GetInt64());
             Assert.Equal(7, statistics.GetProperty("CaptureSuccessCount").GetInt64());
             Assert.Equal(1, statistics.GetProperty("CaptureFailureCount").GetInt64());
+
+            var roundTrip = await NativeWebViewRenderFrameMetadataSerializer.ReadFromFileAsync(outputPath);
+            Assert.Equal(4, roundTrip.Statistics.CompositedCaptureNotificationCount);
+            Assert.Equal(3, roundTrip.Statistics.CompositedDroppedFrameCount);
+            Assert.Equal(2, roundTrip.Statistics.CompositedThrottledFrameCount);
+            Assert.Equal(1, roundTrip.Statistics.CompositedSurfaceUpdateCount);
         }
         finally
         {

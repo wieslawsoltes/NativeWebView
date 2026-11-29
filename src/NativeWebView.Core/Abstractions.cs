@@ -52,7 +52,9 @@ public enum NativeWebViewFeature
     /// <summary>Reports native or user-driven changes to the effective zoom factor.</summary>
     ZoomFactorChangeNotification = 1 << 29,
     /// <summary>Honors synchronous navigation cancellation before native navigation is allowed.</summary>
-    NavigationCancellation = 1 << 30
+    NavigationCancellation = 1 << 30,
+    /// <summary>Can draw live browser content within the application's composition tree.</summary>
+    CompositedRendering = 1 << 31,
 }
 
 /// <summary>Specifies which document frames receive a document-start script.</summary>
@@ -118,11 +120,33 @@ public enum NativeWebViewFocusMoveDirection
     Previous
 }
 
+internal interface INativeWebViewTabNavigation
+{
+    event EventHandler<NativeWebViewTabFocusRequestedEventArgs>? TabFocusRequested;
+    event EventHandler? TabFocusReady;
+    bool IsTabFocusControllerReady { get; }
+    bool TryMoveTabFocus(NativeWebViewFocusMoveDirection direction, bool waitForDocument);
+}
+
+internal sealed class NativeWebViewTabFocusRequestedEventArgs(NativeWebViewFocusMoveDirection direction) : EventArgs
+{
+    public NativeWebViewFocusMoveDirection Direction { get; } = direction;
+    public bool Handled { get; set; }
+}
+
 public enum NativeWebViewRenderMode
 {
     Embedded = 0,
     GpuSurface,
-    Offscreen
+    Offscreen,
+    Composited = 3,
+}
+
+public enum NativeWebViewFrameTransport
+{
+    None,
+    CpuBitmap,
+    SharedGpuTexture,
 }
 
 public enum NativeWindowResizeEdge
@@ -979,6 +1003,11 @@ public interface INativeWebViewContextMenuBackend
         NativeWebViewContextMenuTarget target,
         string text,
         CancellationToken cancellationToken = default);
+}
+
+internal interface INativeWebViewNavigationSourceBackend
+{
+    event EventHandler? NavigationSourceChanged;
 }
 
 public interface INativeWebDialogBackend : IDisposable
