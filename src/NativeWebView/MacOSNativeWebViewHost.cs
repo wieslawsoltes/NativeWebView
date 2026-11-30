@@ -136,6 +136,7 @@ internal sealed class MacOSNativeWebViewHost : IDisposable, INativeNavigationSta
         public static readonly IntPtr NSJsonSerializationClass = ObjC.GetClass("NSJSONSerialization");
         public static readonly IntPtr WKUserContentControllerClass = ObjC.GetClass("WKUserContentController");
         public static readonly IntPtr WKUserScriptClass = ObjC.GetClass("WKUserScript");
+        public static readonly IntPtr WKSnapshotConfigurationClass = ObjC.GetClass("WKSnapshotConfiguration");
         public static readonly IntPtr WKWebViewClass = ObjC.GetClass("WKWebView");
         public static readonly IntPtr WKWebViewConfigurationClass = ObjC.GetClass("WKWebViewConfiguration");
         public static readonly IntPtr WKWebsiteDataStoreClass = ObjC.GetClass("WKWebsiteDataStore");
@@ -175,6 +176,8 @@ internal sealed class MacOSNativeWebViewHost : IDisposable, INativeNavigationSta
         public static readonly IntPtr SelInitWithSourceInjectionTimeForMainFrameOnly = ObjC.GetSelector("initWithSource:injectionTime:forMainFrameOnly:");
         public static readonly IntPtr SelEvaluateJavaScriptCompletionHandler = ObjC.GetSelector("evaluateJavaScript:completionHandler:");
         public static readonly IntPtr SelTakeSnapshotWithConfigurationCompletionHandler = ObjC.GetSelector("takeSnapshotWithConfiguration:completionHandler:");
+        public static readonly IntPtr SelSetAfterScreenUpdates = ObjC.GetSelector("setAfterScreenUpdates:");
+        public static readonly IntPtr SelCgImageForProposedRectContextHints = ObjC.GetSelector("CGImageForProposedRect:context:hints:");
         public static readonly IntPtr SelName = ObjC.GetSelector("name");
         public static readonly IntPtr SelDataWithJsonObjectOptionsError = ObjC.GetSelector("dataWithJSONObject:options:error:");
         public static readonly IntPtr SelInitWithDataEncoding = ObjC.GetSelector("initWithData:encoding:");
@@ -278,6 +281,11 @@ internal sealed class MacOSNativeWebViewHost : IDisposable, INativeNavigationSta
     private readonly Dictionary<IntPtr, ScriptEvaluationContext> _pendingScriptEvaluationBlocks = [];
     private readonly Dictionary<IntPtr, (string CommandId, NativeWebViewContextMenuTarget Target)> _contextMenuCommands = [];
     private readonly PendingNativeOperationRegistry<SnapshotCaptureContext> _pendingSnapshotCaptures = new();
+    private readonly PendingNativeOperationRegistry<RawSnapshotCaptureContext> _pendingRawSnapshotCaptures = new();
+    private IntPtr _fastSnapshotConfigurationHandle;
+    private IntPtr _embeddedParentHandle;
+    private IntPtr _embeddedSuperviewHandle;
+    private bool _isUnderlayActive;
     private long _captureFrameSequence;
     private int _snapshotGeneration;
     private double _zoomFactor = 1d;
@@ -332,6 +340,7 @@ internal sealed class MacOSNativeWebViewHost : IDisposable, INativeNavigationSta
 
             TraceDownload("host.create.ready", $"view=0x{ViewHandle.ToInt64():X}");
             MacOSKeyEquivalentWebView.SetOwner(ViewHandle, _managedHandle);
+            _embeddedParentHandle = parent.Handle;
             ObjC.SendVoidIntPtr(parent.Handle, NativeSymbols.SelAddSubview, ViewHandle);
             InstallWebViewDelegates();
             ObjC.SendVoidCGRect(ViewHandle, NativeSymbols.SelSetFrame, initialFrame);
@@ -353,6 +362,10 @@ internal sealed class MacOSNativeWebViewHost : IDisposable, INativeNavigationSta
     public IntPtr ViewHandle { get; private set; }
 
     public IntPtr ConfigurationHandle { get; private set; }
+
+    internal bool IsDisposed => _disposed;
+
+    internal bool IsCompositedPassthroughEnabled => _compositedPassthroughEnabled;
 
     public double ZoomFactor => _zoomFactor;
 
@@ -384,6 +397,9 @@ internal sealed class MacOSNativeWebViewHost : IDisposable, INativeNavigationSta
             throw new InvalidOperationException("Parent native handle is invalid.");
         }
 
+        _isUnderlayActive = false;
+        _embeddedParentHandle = parent.Handle;
+        SetEmbeddedSuperviewHandle(IntPtr.Zero);
         ObjC.SendVoid(ViewHandle, NativeSymbols.SelRemoveFromSuperview);
         ObjC.SendVoidIntPtr(parent.Handle, NativeSymbols.SelAddSubview, ViewHandle);
         ObjC.SendVoidNUInt(ViewHandle, NativeSymbols.SelSetAutoresizingMask, NSViewWidthSizable | NSViewHeightSizable);
@@ -401,10 +417,150 @@ internal sealed class MacOSNativeWebViewHost : IDisposable, INativeNavigationSta
             return;
         }
 
+        _isUnderlayActive = false;
+        if (_embeddedSuperviewHandle != IntPtr.Zero)
+        {
+            if (ObjC.SendIntPtr(_embeddedSuperviewHandle, NativeSymbols.SelWindow) != IntPtr.Zero)
+                ObjC.SendVoidByte(_embeddedSuperviewHandle, NativeSymbols.SelSetHidden, 0);
+            SetEmbeddedSuperviewHandle(IntPtr.Zero);
+        }
+
+        _embeddedParentHandle = IntPtr.Zero;
         if (ViewHandle != IntPtr.Zero)
         {
             ObjC.SendVoid(ViewHandle, NativeSymbols.SelRemoveFromSuperview);
         }
+    }
+
+    private void SetEmbeddedSuperviewHandle(IntPtr handle)
+    {
+        if (_embeddedSuperviewHandle == handle)
+            return;
+
+        if (_embeddedSuperviewHandle != IntPtr.Zero)
+            ObjC.SendVoid(_embeddedSuperviewHandle, NativeSymbols.SelRelease);
+
+        _embeddedSuperviewHandle = handle != IntPtr.Zero
+            ? ObjC.SendIntPtr(handle, NativeSymbols.SelRetain)
+            : IntPtr.Zero;
+    }
+
+    internal bool AttachToUnderlayContainer(
+        IntPtr underlayContainer,
+        IntPtr avnViewHandle,
+        IntPtr contentViewHandle,
+        double x,
+        double y,
+        double width,
+        double height,
+        bool hidden)
+    {
+        if (_disposed || ViewHandle == IntPtr.Zero || underlayContainer == IntPtr.Zero || !ObjC.IsMainThread())
+            return false;
+
+        var currentSuperview = ObjC.SendIntPtr(ViewHandle, NativeSymbols.SelSuperview);
+        if (currentSuperview != underlayContainer)
+        {
+            if (currentSuperview != IntPtr.Zero &&
+                currentSuperview != avnViewHandle &&
+                currentSuperview != contentViewHandle)
+            {
+                SetEmbeddedSuperviewHandle(currentSuperview);
+            }
+
+            // Retain across reparenting so AppKit never deallocates WKWebView mid-move.
+            _ = ObjC.SendIntPtr(ViewHandle, NativeSymbols.SelRetain);
+            try
+            {
+                ObjC.SendVoid(ViewHandle, NativeSymbols.SelRemoveFromSuperview);
+                ObjC.SendVoidIntPtr(underlayContainer, NativeSymbols.SelAddSubview, ViewHandle);
+            }
+            finally
+            {
+                ObjC.SendVoid(ViewHandle, NativeSymbols.SelRelease);
+            }
+        }
+
+        _isUnderlayActive = true;
+
+        // Keep NativeControlHost's wrapper NSView (which sits above AvnView) hidden so it
+        // never intercepts hits intended for Avalonia overlays layered on top of WKWebView.
+        // Guard explicitly against ever hiding AvnView or contentView itself.
+        if (_embeddedSuperviewHandle != IntPtr.Zero &&
+            _embeddedSuperviewHandle != underlayContainer &&
+            _embeddedSuperviewHandle != avnViewHandle &&
+            _embeddedSuperviewHandle != contentViewHandle)
+        {
+            ObjC.SendVoidByte(_embeddedSuperviewHandle, NativeSymbols.SelSetHidden, 1);
+        }
+
+        ObjC.SendVoidNUInt(ViewHandle, NativeSymbols.SelSetAutoresizingMask, 0);
+        ObjC.SendVoidCGRect(ViewHandle, NativeSymbols.SelSetFrame, new CGRect(new CGPoint(x, y), new CGSize(Math.Max(1d, width), Math.Max(1d, height))));
+        ObjC.SendVoidDouble(ViewHandle, NativeSymbols.SelSetAlphaValue, 1d);
+        ObjC.SendVoidByte(ViewHandle, NativeSymbols.SelSetHidden, hidden ? (byte)1 : (byte)0);
+        return true;
+    }
+
+    internal void DetachFromUnderlayContainer(bool showRestoredView = true)
+    {
+        if (_disposed || ViewHandle == IntPtr.Zero || !ObjC.IsMainThread())
+        {
+            _isUnderlayActive = false;
+            return;
+        }
+
+        if (!_isUnderlayActive)
+            return;
+
+        _isUnderlayActive = false;
+        var embeddedWrapper = _embeddedSuperviewHandle;
+        _embeddedSuperviewHandle = IntPtr.Zero;
+        try
+        {
+            var restoreParent = embeddedWrapper != IntPtr.Zero &&
+                ObjC.SendIntPtr(embeddedWrapper, NativeSymbols.SelWindow) != IntPtr.Zero
+                ? embeddedWrapper
+                : (_embeddedParentHandle != IntPtr.Zero &&
+                   ObjC.SendIntPtr(_embeddedParentHandle, NativeSymbols.SelWindow) != IntPtr.Zero
+                    ? _embeddedParentHandle
+                    : IntPtr.Zero);
+
+            if (restoreParent != IntPtr.Zero)
+            {
+                _ = ObjC.SendIntPtr(ViewHandle, NativeSymbols.SelRetain);
+                try
+                {
+                    ObjC.SendVoid(ViewHandle, NativeSymbols.SelRemoveFromSuperview);
+                    ObjC.SendVoidIntPtr(restoreParent, NativeSymbols.SelAddSubview, ViewHandle);
+                }
+                finally
+                {
+                    ObjC.SendVoid(ViewHandle, NativeSymbols.SelRelease);
+                }
+
+                // Only unhide NativeControlHost's own wrapper NSView (never AvnView) and respect visibility.
+                if (restoreParent == embeddedWrapper)
+                    ObjC.SendVoidByte(restoreParent, NativeSymbols.SelSetHidden, showRestoredView ? (byte)0 : (byte)1);
+
+                ObjC.SendVoidNUInt(ViewHandle, NativeSymbols.SelSetAutoresizingMask, NSViewWidthSizable | NSViewHeightSizable);
+                RestoreEmbeddedFrame();
+            }
+            else
+            {
+                ObjC.SendVoid(ViewHandle, NativeSymbols.SelRemoveFromSuperview);
+            }
+        }
+        finally
+        {
+            if (embeddedWrapper != IntPtr.Zero)
+                ObjC.SendVoid(embeddedWrapper, NativeSymbols.SelRelease);
+        }
+
+        ObjC.SendVoidByte(ViewHandle, NativeSymbols.SelSetHidden, showRestoredView ? (byte)0 : (byte)1);
+        ObjC.SendVoidDouble(
+            ViewHandle,
+            NativeSymbols.SelSetAlphaValue,
+            _renderMode == NativeWebViewRenderMode.Embedded ? 1d : ResolveCompositedOverlayAlpha());
     }
 
     public bool SupportsRenderMode(NativeWebViewRenderMode renderMode)
@@ -420,13 +576,14 @@ internal sealed class MacOSNativeWebViewHost : IDisposable, INativeNavigationSta
 
         if (_renderMode == NativeWebViewRenderMode.Embedded)
         {
+            DetachFromUnderlayContainer();
             ObjC.SendVoidByte(ViewHandle, NativeSymbols.SelSetHidden, 0);
             ObjC.SendVoidDouble(ViewHandle, NativeSymbols.SelSetAlphaValue, 1d);
         }
-        else
+        else if (!_isUnderlayActive)
         {
             // AppKit skips hit-testing for near-zero alpha values; keep a faint overlay so
-            // mouse/keyboard continue to target the WKWebView in composited modes.
+            // mouse/keyboard continue to target the WKWebView in snapshot-composited modes.
             ObjC.SendVoidByte(ViewHandle, NativeSymbols.SelSetHidden, 0);
             ObjC.SendVoidDouble(ViewHandle, NativeSymbols.SelSetAlphaValue, ResolveCompositedOverlayAlpha());
             TryMakeFirstResponder();
@@ -440,7 +597,10 @@ internal sealed class MacOSNativeWebViewHost : IDisposable, INativeNavigationSta
         ObjectDisposedException.ThrowIf(_disposed, this);
 
         _compositedPassthroughEnabled = enabled;
-        if (_renderMode != NativeWebViewRenderMode.Embedded && ViewHandle != IntPtr.Zero)
+        if (enabled)
+            DetachFromUnderlayContainer();
+
+        if (_renderMode != NativeWebViewRenderMode.Embedded && ViewHandle != IntPtr.Zero && !_isUnderlayActive)
         {
             ObjC.SendVoidDouble(ViewHandle, NativeSymbols.SelSetAlphaValue, ResolveCompositedOverlayAlpha());
         }
@@ -844,6 +1004,7 @@ internal sealed class MacOSNativeWebViewHost : IDisposable, INativeNavigationSta
         _disposed = true;
         Interlocked.Increment(ref _snapshotGeneration);
         CompletePendingSnapshotCaptures();
+        CompletePendingRawSnapshotCaptures();
         try
         {
             var cleanupResult = CreateCleanupCoordinator().Rollback();
@@ -898,6 +1059,8 @@ internal sealed class MacOSNativeWebViewHost : IDisposable, INativeNavigationSta
         var downloadBridgeNameHandle = _downloadBridgeNameHandle;
         var webMessageBridgeNameHandle = _webMessageBridgeNameHandle;
         var userContentControllerHandle = _userContentControllerHandle;
+        var fastSnapshotConfigHandle = _fastSnapshotConfigurationHandle;
+        var embeddedSuperviewHandle = _embeddedSuperviewHandle;
         var viewHandle = ViewHandle;
         var scriptEvaluations = _pendingScriptEvaluationBlocks.Values.ToArray();
         var startDownloadContexts = _pendingStartDownloadBlocks.Values.ToArray();
@@ -910,6 +1073,10 @@ internal sealed class MacOSNativeWebViewHost : IDisposable, INativeNavigationSta
         _downloadBridgeNameHandle = IntPtr.Zero;
         _webMessageBridgeNameHandle = IntPtr.Zero;
         _userContentControllerHandle = IntPtr.Zero;
+        _fastSnapshotConfigurationHandle = IntPtr.Zero;
+        _embeddedParentHandle = IntPtr.Zero;
+        _embeddedSuperviewHandle = IntPtr.Zero;
+        _isUnderlayActive = false;
         ViewHandle = IntPtr.Zero;
         _pendingScriptEvaluationBlocks.Clear();
         _pendingStartDownloadBlocks.Clear();
@@ -937,6 +1104,10 @@ internal sealed class MacOSNativeWebViewHost : IDisposable, INativeNavigationSta
             cleanup.Register(() => ObjC.SendVoid(downloadBridgeNameHandle, NativeSymbols.SelRelease));
         if (webMessageBridgeNameHandle != IntPtr.Zero)
             cleanup.Register(() => ObjC.SendVoid(webMessageBridgeNameHandle, NativeSymbols.SelRelease));
+        if (fastSnapshotConfigHandle != IntPtr.Zero)
+            cleanup.Register(() => ObjC.SendVoid(fastSnapshotConfigHandle, NativeSymbols.SelRelease));
+        if (embeddedSuperviewHandle != IntPtr.Zero)
+            cleanup.Register(() => ObjC.SendVoid(embeddedSuperviewHandle, NativeSymbols.SelRelease));
         if (userContentControllerHandle != IntPtr.Zero)
         {
             cleanup.Register(
@@ -1023,6 +1194,9 @@ internal sealed class MacOSNativeWebViewHost : IDisposable, INativeNavigationSta
 
     private void RestoreEmbeddedFrame()
     {
+        if (_isUnderlayActive)
+            return;
+
         var superView = ObjC.SendIntPtr(ViewHandle, NativeSymbols.SelSuperview);
         if (superView == IntPtr.Zero)
         {
@@ -1262,6 +1436,391 @@ internal sealed class MacOSNativeWebViewHost : IDisposable, INativeNavigationSta
     {
         foreach (var capture in _pendingSnapshotCaptures.CloseAndSnapshot())
             capture.CompleteForOwnerDisposal();
+    }
+
+    internal async Task<NativeWebViewRenderFrame?> CaptureFrameAsync(
+        NativeWebViewRenderMode renderMode,
+        int pixelWidth,
+        int pixelHeight,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+
+        if (!SupportsRenderMode(renderMode) || renderMode == NativeWebViewRenderMode.Embedded)
+            return null;
+
+        ObjectDisposedException.ThrowIf(_disposed, this);
+
+        var width = Math.Max(1, pixelWidth);
+        var height = Math.Max(1, pixelHeight);
+        SetCaptureSize(width, height);
+
+        using var raw = await CaptureRawSnapshotAsync(cancellationToken).ConfigureAwait(false);
+        if (raw is not null && TryCreateRenderFrameFromRawSnapshot(raw, renderMode, out var frame))
+            return frame;
+
+        if (_disposed)
+            return null;
+
+        if (ObjC.IsMainThread())
+            return TryCaptureFrame(renderMode, width, height, out var fallbackFrame) ? fallbackFrame : null;
+
+        return await Dispatcher.UIThread.InvokeAsync(() =>
+            !_disposed && TryCaptureFrame(renderMode, width, height, out var uiFallbackFrame)
+                ? uiFallbackFrame
+                : null);
+    }
+
+    internal Task<MacOSRawSnapshot?> CaptureRawSnapshotAsync(CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (_disposed || ViewHandle == IntPtr.Zero)
+            return Task.FromResult<MacOSRawSnapshot?>(null);
+
+        if (Dispatcher.UIThread.CheckAccess())
+            return CaptureRawSnapshotOnUiThreadAsync(cancellationToken);
+
+        return Dispatcher.UIThread.InvokeAsync(() => CaptureRawSnapshotOnUiThreadAsync(cancellationToken));
+    }
+
+    private Task<MacOSRawSnapshot?> CaptureRawSnapshotOnUiThreadAsync(CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (_disposed ||
+            ViewHandle == IntPtr.Zero ||
+            !ObjC.SendBoolIntPtr(
+                ViewHandle,
+                NativeSymbols.SelRespondsToSelector,
+                NativeSymbols.SelTakeSnapshotWithConfigurationCompletionHandler))
+        {
+            return Task.FromResult<MacOSRawSnapshot?>(null);
+        }
+
+        var bounds = ObjC.SendCGRect(ViewHandle, NativeSymbols.SelBounds);
+        if (bounds.Size.Width <= 0 || bounds.Size.Height <= 0)
+            return Task.FromResult<MacOSRawSnapshot?>(null);
+
+        var snapshotConfig = EnsureFastSnapshotConfiguration();
+        var context = new RawSnapshotCaptureContext(this, Volatile.Read(ref _snapshotGeneration), cancellationToken);
+        IntPtr block = IntPtr.Zero;
+        try
+        {
+            context.ManagedHandle = GCHandle.Alloc(context);
+            block = RawSnapshotBlockBridge.Create(context.ManagedHandle);
+            if (block == IntPtr.Zero)
+            {
+                context.DisposeManagedState();
+                return Task.FromResult<MacOSRawSnapshot?>(null);
+            }
+
+            if (!_pendingRawSnapshotCaptures.TryAdd(context))
+            {
+                context.Completion.TrySetResult(null);
+                return context.Completion.Task;
+            }
+
+            if (cancellationToken.CanBeCanceled)
+            {
+                context.CancellationRegistration = cancellationToken.Register(
+                    static state =>
+                    {
+                        var capture = (RawSnapshotCaptureContext)state!;
+                        capture.Completion.TrySetCanceled(capture.CancellationToken);
+                    },
+                    context);
+            }
+
+            if (!cancellationToken.IsCancellationRequested)
+            {
+                // WKWebView.takeSnapshotWithConfiguration: captures hardware-accelerated <video>
+                // (e.g. YouTube) cleanly without toggling alphaValue or stalling AppKit synchronously.
+                ObjC.SendVoidIntPtrIntPtr(
+                    ViewHandle,
+                    NativeSymbols.SelTakeSnapshotWithConfigurationCompletionHandler,
+                    snapshotConfig,
+                    block);
+            }
+
+            return context.Completion.Task;
+        }
+        catch
+        {
+            if (block == IntPtr.Zero)
+                context.DisposeManagedState();
+            else
+                context.Completion.TrySetResult(null);
+            return Task.FromResult<MacOSRawSnapshot?>(null);
+        }
+        finally
+        {
+            RawSnapshotBlockBridge.Release(block);
+        }
+    }
+
+    private IntPtr EnsureFastSnapshotConfiguration()
+    {
+        if (_fastSnapshotConfigurationHandle != IntPtr.Zero)
+            return _fastSnapshotConfigurationHandle;
+
+        if (NativeSymbols.WKSnapshotConfigurationClass == IntPtr.Zero)
+            return IntPtr.Zero;
+
+        var config = ObjC.SendIntPtr(
+            ObjC.SendIntPtr(NativeSymbols.WKSnapshotConfigurationClass, NativeSymbols.SelAlloc),
+            NativeSymbols.SelInit);
+        if (config == IntPtr.Zero)
+            return IntPtr.Zero;
+
+        // afterScreenUpdates = NO returns the live GPU-composited frame immediately
+        // without forcing an extra synchronous layout/commit cycle (macOS 10.15+).
+        if (ObjC.SendBoolIntPtr(config, NativeSymbols.SelRespondsToSelector, NativeSymbols.SelSetAfterScreenUpdates))
+            ObjC.SendVoidByte(config, NativeSymbols.SelSetAfterScreenUpdates, 0);
+        _fastSnapshotConfigurationHandle = config;
+        return config;
+    }
+
+    private void RawSnapshotCaptureCompleted(RawSnapshotCaptureContext context, IntPtr image, IntPtr error)
+    {
+        var pool = MacOSGpuNative.objc_autoreleasePoolPush();
+        try
+        {
+            if (_disposed ||
+                context.Generation != Volatile.Read(ref _snapshotGeneration) ||
+                context.CancellationToken.IsCancellationRequested ||
+                error != IntPtr.Zero ||
+                image == IntPtr.Zero)
+            {
+                context.Completion.TrySetResult(null);
+                return;
+            }
+
+            var rawSnapshot = TryCreateRawSnapshot(image);
+            if (!context.Completion.TrySetResult(rawSnapshot))
+                rawSnapshot?.Dispose();
+        }
+        catch
+        {
+            context.Completion.TrySetResult(null);
+        }
+        finally
+        {
+            MacOSGpuNative.objc_autoreleasePoolPop(pool);
+        }
+    }
+
+    private void RawSnapshotCaptureReleased(RawSnapshotCaptureContext context)
+    {
+        _pendingRawSnapshotCaptures.Remove(context);
+    }
+
+    private void CompletePendingRawSnapshotCaptures()
+    {
+        foreach (var capture in _pendingRawSnapshotCaptures.CloseAndSnapshot())
+            capture.CompleteForOwnerDisposal();
+    }
+
+    private static unsafe MacOSRawSnapshot? TryCreateRawSnapshot(IntPtr nsImage)
+    {
+        var cgImage = ObjC.SendIntPtrIntPtrIntPtrIntPtr(
+            nsImage,
+            NativeSymbols.SelCgImageForProposedRectContextHints,
+            IntPtr.Zero,
+            IntPtr.Zero,
+            IntPtr.Zero);
+        if (cgImage == IntPtr.Zero)
+            return null;
+
+        var widthLong = CoreGraphicsNative.CGImageGetWidth(cgImage);
+        var heightLong = CoreGraphicsNative.CGImageGetHeight(cgImage);
+        if (widthLong == 0 || heightLong == 0 || widthLong > int.MaxValue / 4 || heightLong > int.MaxValue)
+            return null;
+
+        var width = (int)widthLong;
+        var height = (int)heightLong;
+        var bpc = CoreGraphicsNative.CGImageGetBitsPerComponent(cgImage);
+        var bpp = CoreGraphicsNative.CGImageGetBitsPerPixel(cgImage);
+        var bprLong = CoreGraphicsNative.CGImageGetBytesPerRow(cgImage);
+        var bitmapInfo = CoreGraphicsNative.CGImageGetBitmapInfo(cgImage);
+
+        const uint byteOrderMask = 0x7000u;
+        const uint byteOrderDefault = 0x0000u;
+        const uint byteOrder32Little = 0x2000u;
+        const uint byteOrder32Big = 0x4000u;
+        const uint alphaInfoMask = 0x1Fu;
+        const uint alphaPremulLast = 1u;
+        const uint alphaPremulFirst = 2u;
+        const uint alphaNoneSkipLast = 5u;
+        const uint alphaNoneSkipFirst = 6u;
+
+        var byteOrder = bitmapInfo & byteOrderMask;
+        var alphaInfo = bitmapInfo & alphaInfoMask;
+        var isBgra = bpc == 8 && bpp == 32 && byteOrder == byteOrder32Little &&
+            (alphaInfo == alphaPremulFirst || alphaInfo == alphaNoneSkipFirst);
+        var isRgba = bpc == 8 && bpp == 32 && (byteOrder == byteOrder32Big || byteOrder == byteOrderDefault) &&
+            (alphaInfo == alphaPremulLast || alphaInfo == alphaNoneSkipLast);
+        var isOpaque = alphaInfo == alphaNoneSkipFirst || alphaInfo == alphaNoneSkipLast;
+
+        if ((isBgra || isRgba) && bprLong >= (nuint)((long)width * 4) && bprLong <= int.MaxValue)
+        {
+            var provider = CoreGraphicsNative.CGImageGetDataProvider(cgImage);
+            if (provider != IntPtr.Zero)
+            {
+                var cfData = CoreGraphicsNative.CGDataProviderCopyData(provider);
+                if (cfData != IntPtr.Zero)
+                {
+                    var ptr = CoreGraphicsNative.CFDataGetBytePtr(cfData);
+                    var len = (long)CoreGraphicsNative.CFDataGetLength(cfData);
+                    var bpr = (int)bprLong;
+                    var requiredBytes = (long)(height - 1) * bpr + (long)width * 4;
+                    if (ptr != IntPtr.Zero && len >= requiredBytes)
+                    {
+                        return new MacOSRawSnapshot(cfData, ptr, len, width, height, bpr, isBgra, contentHash: 0, isOpaque: isOpaque);
+                    }
+
+                    MacOSGpuNative.CFRelease(cfData);
+                }
+            }
+        }
+
+        // Fallback for non-standard CGImage layouts: normalize once into a BGRA8888 Premultiplied CFMutableData.
+        var fallbackBpr = width * 4;
+        var fallbackLength = (long)fallbackBpr * height;
+        if (fallbackLength <= 0 || fallbackLength > int.MaxValue)
+            return null;
+
+        var mutableData = CoreGraphicsNative.CFDataCreateMutable(IntPtr.Zero, (nint)fallbackLength);
+        if (mutableData == IntPtr.Zero)
+            return null;
+
+        CoreGraphicsNative.CFDataSetLength(mutableData, (nint)fallbackLength);
+        var mutablePtr = CoreGraphicsNative.CFDataGetMutableBytePtr(mutableData);
+        if (mutablePtr == IntPtr.Zero)
+        {
+            MacOSGpuNative.CFRelease(mutableData);
+            return null;
+        }
+
+        var colorSpace = CoreGraphicsNative.CGColorSpaceCreateDeviceRGB();
+        if (colorSpace == IntPtr.Zero)
+        {
+            MacOSGpuNative.CFRelease(mutableData);
+            return null;
+        }
+
+        try
+        {
+            const uint bgraPremulInfo = byteOrder32Little | alphaPremulFirst;
+            var ctx = CoreGraphicsNative.CGBitmapContextCreate(
+                mutablePtr,
+                (nuint)width,
+                (nuint)height,
+                8,
+                (nuint)fallbackBpr,
+                colorSpace,
+                bgraPremulInfo);
+            if (ctx == IntPtr.Zero)
+            {
+                MacOSGpuNative.CFRelease(mutableData);
+                return null;
+            }
+
+            try
+            {
+                CoreGraphicsNative.CGContextDrawImage(
+                    ctx,
+                    new CGRect(new CGPoint(0, 0), new CGSize(width, height)),
+                    cgImage);
+            }
+            finally
+            {
+                CoreGraphicsNative.CGContextRelease(ctx);
+            }
+        }
+        finally
+        {
+            CoreGraphicsNative.CGColorSpaceRelease(colorSpace);
+        }
+
+        return new MacOSRawSnapshot(mutableData, mutablePtr, fallbackLength, width, height, fallbackBpr, isBgra: true, contentHash: 0);
+    }
+
+    private unsafe bool TryCreateRenderFrameFromRawSnapshot(
+        MacOSRawSnapshot raw,
+        NativeWebViewRenderMode renderMode,
+        out NativeWebViewRenderFrame? frame)
+    {
+        frame = null;
+        if (raw.DataPointer == 0 || raw.PixelWidth <= 0 || raw.PixelHeight <= 0 || raw.BytesPerRow < raw.PixelWidth * 4)
+            return false;
+
+        var totalBytes = checked(raw.BytesPerRow * raw.PixelHeight);
+        var pixelData = new byte[totalBytes];
+        if (raw.IsBgra)
+        {
+            if (raw.DataLength >= totalBytes)
+            {
+                Marshal.Copy(raw.DataPointer, pixelData, 0, totalBytes);
+            }
+            else
+            {
+                var rowCopyBytes = raw.PixelWidth * 4;
+                for (var y = 0; y < raw.PixelHeight; y++)
+                {
+                    Marshal.Copy(
+                        IntPtr.Add(raw.DataPointer, y * raw.BytesPerRow),
+                        pixelData,
+                        y * raw.BytesPerRow,
+                        rowCopyBytes);
+                }
+            }
+
+            if (raw.IsOpaque)
+            {
+                fixed (byte* dstBase = pixelData)
+                {
+                    for (var y = 0; y < raw.PixelHeight; y++)
+                    {
+                        var dstRow = dstBase + (nint)y * raw.BytesPerRow;
+                        for (var x = 0; x < raw.PixelWidth; x++)
+                            dstRow[x * 4 + 3] = 0xFF;
+                    }
+                }
+            }
+        }
+        else
+        {
+            // Swizzle RGBA -> BGRA for NativeWebViewRenderPixelFormat.Bgra8888Premultiplied.
+            var srcBase = (byte*)raw.DataPointer;
+            fixed (byte* dstBase = pixelData)
+            {
+                for (var y = 0; y < raw.PixelHeight; y++)
+                {
+                    var srcRow = srcBase + (nint)y * raw.BytesPerRow;
+                    var dstRow = dstBase + (nint)y * raw.BytesPerRow;
+                    for (var x = 0; x < raw.PixelWidth; x++)
+                    {
+                        var o = x * 4;
+                        dstRow[o + 0] = srcRow[o + 2];
+                        dstRow[o + 1] = srcRow[o + 1];
+                        dstRow[o + 2] = srcRow[o + 0];
+                        dstRow[o + 3] = raw.IsOpaque ? (byte)0xFF : srcRow[o + 3];
+                    }
+                }
+            }
+        }
+
+        frame = new NativeWebViewRenderFrame(
+            raw.PixelWidth,
+            raw.PixelHeight,
+            raw.BytesPerRow,
+            NativeWebViewRenderPixelFormat.Bgra8888Premultiplied,
+            pixelData,
+            isSynthetic: false,
+            frameId: Interlocked.Increment(ref _captureFrameSequence),
+            capturedAtUtc: DateTimeOffset.UtcNow,
+            renderMode: renderMode,
+            origin: NativeWebViewRenderFrameOrigin.NativeCapture);
+        return true;
     }
 
     private static NativeWebViewSnapshot? TryCreateSnapshot(IntPtr image)
@@ -3777,6 +4336,59 @@ internal sealed class MacOSNativeWebViewHost : IDisposable, INativeNavigationSta
         }
     }
 
+    private sealed class RawSnapshotCaptureContext
+    {
+        private int _managedStateDisposed;
+        private int _nativeOwnershipCount;
+
+        public RawSnapshotCaptureContext(
+            MacOSNativeWebViewHost owner,
+            int generation,
+            CancellationToken cancellationToken)
+        {
+            Owner = owner;
+            Generation = generation;
+            CancellationToken = cancellationToken;
+            Completion = new TaskCompletionSource<MacOSRawSnapshot?>(
+                TaskCreationOptions.RunContinuationsAsynchronously);
+        }
+
+        public MacOSNativeWebViewHost Owner { get; }
+        public int Generation { get; }
+        public CancellationToken CancellationToken { get; }
+        public TaskCompletionSource<MacOSRawSnapshot?> Completion { get; }
+        public CancellationTokenRegistration CancellationRegistration { get; set; }
+        public GCHandle ManagedHandle { get; set; }
+
+        public void AddNativeOwnership() => Interlocked.Increment(ref _nativeOwnershipCount);
+
+        public void ReleaseNativeOwnership()
+        {
+            if (Interlocked.Decrement(ref _nativeOwnershipCount) != 0)
+                return;
+
+            Owner.RawSnapshotCaptureReleased(this);
+            Completion.TrySetResult(null);
+            DisposeManagedState();
+        }
+
+        public void CompleteForOwnerDisposal()
+        {
+            Completion.TrySetResult(null);
+            CancellationRegistration.Dispose();
+        }
+
+        public void DisposeManagedState()
+        {
+            if (Interlocked.Exchange(ref _managedStateDisposed, 1) != 0)
+                return;
+
+            CancellationRegistration.Dispose();
+            if (ManagedHandle.IsAllocated)
+                ManagedHandle.Free();
+        }
+    }
+
     internal sealed class NativeBlockOwnershipState
     {
         // The GCHandle is valid until both the managed pending entry and every physical native
@@ -5625,6 +6237,197 @@ internal sealed class MacOSNativeWebViewHost : IDisposable, INativeNavigationSta
         }
     }
 
+    private static unsafe class RawSnapshotBlockBridge
+    {
+        private const int BlockHasCopyDispose = 1 << 25;
+        private const int BlockHasSignature = 1 << 30;
+        private static readonly CompletionDelegate CompletionCallback = Complete;
+        private static readonly CopyDelegate CopyCallback = Copy;
+        private static readonly DisposeDelegate DisposeCallback = Dispose;
+        private static readonly Lazy<IntPtr> Descriptor = new(CreateDescriptor);
+
+        public static IntPtr Create(GCHandle contextHandle)
+        {
+            var concreteBlockClass = Blocks.GetConcreteStackBlockClass();
+            if (concreteBlockClass == IntPtr.Zero)
+                return IntPtr.Zero;
+
+            var literal = new RawSnapshotBlockLiteral
+            {
+                Isa = concreteBlockClass,
+                Flags = BlockHasCopyDispose | BlockHasSignature,
+                Invoke = Marshal.GetFunctionPointerForDelegate(CompletionCallback),
+                Descriptor = Descriptor.Value,
+                ContextHandle = GCHandle.ToIntPtr(contextHandle),
+            };
+
+            return Blocks.Block_copy((IntPtr)(&literal));
+        }
+
+        public static void Release(IntPtr block)
+        {
+            if (block != IntPtr.Zero)
+                Blocks.Block_release(block);
+        }
+
+        private static void Complete(IntPtr block, IntPtr image, IntPtr error)
+        {
+            try
+            {
+                if (TryGetContext(block) is { } context)
+                    context.Owner.RawSnapshotCaptureCompleted(context, image, error);
+            }
+            catch
+            {
+                // Exceptions must never cross an Objective-C block ABI callback.
+            }
+        }
+
+        private static void Copy(IntPtr destination, IntPtr source)
+        {
+            _ = source;
+            try
+            {
+                TryGetContext(destination)?.AddNativeOwnership();
+            }
+            catch
+            {
+            }
+        }
+
+        private static void Dispose(IntPtr block)
+        {
+            try
+            {
+                TryGetContext(block)?.ReleaseNativeOwnership();
+            }
+            catch
+            {
+            }
+        }
+
+        private static RawSnapshotCaptureContext? TryGetContext(IntPtr block)
+        {
+            if (block == IntPtr.Zero)
+                return null;
+
+            var contextHandle = ((RawSnapshotBlockLiteral*)block)->ContextHandle;
+            if (contextHandle == IntPtr.Zero)
+                return null;
+
+            return GCHandle.FromIntPtr(contextHandle).Target as RawSnapshotCaptureContext;
+        }
+
+        private static IntPtr CreateDescriptor()
+        {
+            var descriptor = new BlockDescriptor
+            {
+                Size = (UIntPtr)Marshal.SizeOf<RawSnapshotBlockLiteral>(),
+                CopyHelper = Marshal.GetFunctionPointerForDelegate(CopyCallback),
+                DisposeHelper = Marshal.GetFunctionPointerForDelegate(DisposeCallback),
+                Signature = Marshal.StringToHGlobalAnsi("v@?@@"),
+            };
+
+            var handle = Marshal.AllocHGlobal(Marshal.SizeOf<BlockDescriptor>());
+            Marshal.StructureToPtr(descriptor, handle, fDeleteOld: false);
+            return handle;
+        }
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate void CompletionDelegate(IntPtr block, IntPtr image, IntPtr error);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate void CopyDelegate(IntPtr destination, IntPtr source);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate void DisposeDelegate(IntPtr block);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct RawSnapshotBlockLiteral
+        {
+            public IntPtr Isa;
+            public int Flags;
+            public int Reserved;
+            public IntPtr Invoke;
+            public IntPtr Descriptor;
+            public IntPtr ContextHandle;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct BlockDescriptor
+        {
+            public UIntPtr Reserved;
+            public UIntPtr Size;
+            public IntPtr CopyHelper;
+            public IntPtr DisposeHelper;
+            public IntPtr Signature;
+        }
+    }
+
+    private static class CoreGraphicsNative
+    {
+        [DllImport("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")]
+        public static extern nuint CGImageGetWidth(IntPtr image);
+
+        [DllImport("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")]
+        public static extern nuint CGImageGetHeight(IntPtr image);
+
+        [DllImport("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")]
+        public static extern nuint CGImageGetBitsPerComponent(IntPtr image);
+
+        [DllImport("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")]
+        public static extern nuint CGImageGetBitsPerPixel(IntPtr image);
+
+        [DllImport("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")]
+        public static extern nuint CGImageGetBytesPerRow(IntPtr image);
+
+        [DllImport("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")]
+        public static extern uint CGImageGetBitmapInfo(IntPtr image);
+
+        [DllImport("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")]
+        public static extern IntPtr CGImageGetDataProvider(IntPtr image);
+
+        [DllImport("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")]
+        public static extern IntPtr CGDataProviderCopyData(IntPtr provider);
+
+        [DllImport("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")]
+        public static extern IntPtr CGColorSpaceCreateDeviceRGB();
+
+        [DllImport("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")]
+        public static extern void CGColorSpaceRelease(IntPtr space);
+
+        [DllImport("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")]
+        public static extern IntPtr CGBitmapContextCreate(
+            IntPtr data,
+            nuint width,
+            nuint height,
+            nuint bitsPerComponent,
+            nuint bytesPerRow,
+            IntPtr space,
+            uint bitmapInfo);
+
+        [DllImport("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")]
+        public static extern void CGContextDrawImage(IntPtr context, CGRect rect, IntPtr image);
+
+        [DllImport("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")]
+        public static extern void CGContextRelease(IntPtr context);
+
+        [DllImport("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")]
+        public static extern IntPtr CFDataGetBytePtr(IntPtr data);
+
+        [DllImport("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")]
+        public static extern nint CFDataGetLength(IntPtr data);
+
+        [DllImport("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")]
+        public static extern IntPtr CFDataCreateMutable(IntPtr allocator, nint capacity);
+
+        [DllImport("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")]
+        public static extern void CFDataSetLength(IntPtr data, nint length);
+
+        [DllImport("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")]
+        public static extern IntPtr CFDataGetMutableBytePtr(IntPtr data);
+    }
+
     private static class ObjC
     {
         private const int RtldNow = 2;
@@ -5716,6 +6519,9 @@ internal sealed class MacOSNativeWebViewHost : IDisposable, INativeNavigationSta
 
         [DllImport("/usr/lib/libobjc.A.dylib", EntryPoint = "objc_msgSend")]
         private static extern CGRect objc_msgSend_CGRect(IntPtr receiver, IntPtr selector);
+
+        [DllImport("/usr/lib/libobjc.A.dylib", EntryPoint = "objc_msgSend_stret")]
+        private static extern void objc_msgSend_stret_CGRect(out CGRect result, IntPtr receiver, IntPtr selector);
 
         [DllImport("/usr/lib/libobjc.A.dylib", EntryPoint = "objc_msgSend")]
         private static extern byte objc_msgSend_Byte_IntPtr(IntPtr receiver, IntPtr selector, IntPtr arg1);
@@ -5898,6 +6704,12 @@ internal sealed class MacOSNativeWebViewHost : IDisposable, INativeNavigationSta
 
         public static CGRect SendCGRect(IntPtr receiver, IntPtr selector)
         {
+            if (RuntimeInformation.ProcessArchitecture == Architecture.X64)
+            {
+                objc_msgSend_stret_CGRect(out var rect, receiver, selector);
+                return rect;
+            }
+
             return objc_msgSend_CGRect(receiver, selector);
         }
 

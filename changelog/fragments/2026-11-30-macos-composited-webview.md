@@ -1,0 +1,3 @@
+[Added] Added GPU-composited macOS `WKWebView` rendering (`NativeWebViewRenderMode.Composited`, `SharedGpuTexture`) using hardware WindowServer underlay compositing by default on Avalonia Metal and OpenGL backends, with automatic zero-copy Metal (`MTLBuffer` -> linear `MTLTexture`) / OpenGL GPU snapshot fallback and automatic `CpuBitmap` fallback in software rendering.
+[Changed] Updated macOS `CaptureRenderFrameAsync` to use async `WKWebView.takeSnapshotWithConfiguration:` with concurrent caller coalescing so programmatic frame capture preserves live `<video>` frames, and added optional `CompositedFrameRateLimit` support on macOS.
+[Packaging] Bumped NativeWebView packages to 12.2.0.2.
