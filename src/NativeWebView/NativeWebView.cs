@@ -59,6 +59,7 @@ public class NativeWebView : NativeControlHost, IDisposable
 
     private bool _isAttached;
     private bool _frameCaptureInProgress;
+    private Task<NativeWebViewRenderFrame?>? _inFlightFrameCapture;
     private bool _isUsingSyntheticFrameSource;
     private bool _isMacOsCompositedPassthroughActive;
     private bool? _macOsCompositedPassthroughOverride;
@@ -167,8 +168,8 @@ public class NativeWebView : NativeControlHost, IDisposable
         set => SetValue(RenderFramesPerSecondProperty, value);
     }
 
-    /// <summary>Gets or sets the optional Windows Composited presentation rate limit in frames per second.</summary>
-    /// <remarks>A null value uses the default Windows presentation rate.</remarks>
+    /// <summary>Gets or sets the optional Composited presentation rate limit in frames per second.</summary>
+    /// <remarks>A null value uses the default platform presentation rate.</remarks>
     public int? CompositedFrameRateLimit
     {
         get => GetValue(CompositedFrameRateLimitProperty);
@@ -182,6 +183,24 @@ public class NativeWebView : NativeControlHost, IDisposable
     public NativeWebViewRenderStatistics RenderStatistics => _renderStatisticsTracker.CreateSnapshot();
 
     internal NativeWebViewRenderStatisticsTracker RenderStatisticsTracker => _renderStatisticsTracker;
+
+    internal MacOSNativeWebViewHost? MacOSHost => _macOSHost;
+
+    internal bool IsActiveInstancePresenter => !_instance.IsDisposed && _instance.ActivePresenterId == _presenterId;
+
+    internal bool IsMacOsCompositedPassthroughActive => _isMacOsCompositedPassthroughActive;
+
+    internal void RequestRestoredNativeControlPosition()
+    {
+        if (!_isDisposed && _isAttached)
+            TryUpdateNativeControlPosition();
+    }
+
+    internal void OnMacOSCompositedPresenterFallback()
+    {
+        if (!_isDisposed)
+            ApplyRenderModeState(forceRefresh: true);
+    }
 
     /// <summary>Gets the frame transport used by the active composited presenter.</summary>
     public NativeWebViewFrameTransport FrameTransport =>
@@ -460,7 +479,7 @@ public class NativeWebView : NativeControlHost, IDisposable
             return null;
         }
 
-        return await CaptureAndRenderFrameAsync(cancellationToken).ConfigureAwait(true);
+        return await CaptureAndRenderFrameAsync(cancellationToken, waitForInFlight: true).ConfigureAwait(true);
     }
 
     /// <summary>Captures the visible viewport of an initialized native WebView as PNG data.</summary>
@@ -568,12 +587,7 @@ public class NativeWebView : NativeControlHost, IDisposable
     public void SetCompositedPassthroughOverride(bool? enabled)
     {
         _macOsCompositedPassthroughOverride = enabled;
-        UpdateMacOsCompositedPassthroughPolicy();
-
-        if (RenderMode != NativeWebViewRenderMode.Embedded)
-        {
-            _ = CaptureAndRenderFrameAsync();
-        }
+        ApplyRenderModeState(forceRefresh: RenderMode != NativeWebViewRenderMode.Embedded);
     }
 
     private void AttachControllerEventForwarders()
@@ -1215,6 +1229,7 @@ public class NativeWebView : NativeControlHost, IDisposable
                 _macOSHost.IsContextMenuEnabled = _controller.IsContextMenuEnabled;
                 _macOSHost.AttachToParent(parent);
                 ApplyRenderModeToNativeHost();
+                _compositedPresenter?.Update();
                 // The retained WKWebView keeps its document, history and in-flight navigation.
                 // AttachToParent resumes pending loads without restarting authentication.
                 return _macOSHost.PlatformHandle;
@@ -1241,6 +1256,7 @@ public class NativeWebView : NativeControlHost, IDisposable
             ReplayCurrentMacOsNavigationAfterHostAttach();
 
             ApplyRenderModeToNativeHost();
+            _compositedPresenter?.Update();
             return _macOSHost.PlatformHandle;
         }
 
@@ -1326,6 +1342,11 @@ public class NativeWebView : NativeControlHost, IDisposable
     {
         if (!_isDisposed && _controller.TryGetBackend<INativeWebViewCompositedBackend>(out var compositionBackend))
             _compositedPresenter = compositionBackend.CreateCompositedPresenter(this);
+        else if (!_isDisposed &&
+                 _controller.Platform == NativeWebViewPlatform.MacOS &&
+                 OperatingSystem.IsMacOS() &&
+                 TopLevel.GetTopLevel(this) is not null)
+            _compositedPresenter = new MacOSCompositedPresenter(this);
         // The native attachment can start backend initialization immediately.
         base.OnAttachedToVisualTree(e);
         _isAttached = true;
@@ -1486,10 +1507,29 @@ public class NativeWebView : NativeControlHost, IDisposable
 
     private void RefreshNativeLayout()
     {
+        if (_compositedPresenter is MacOSCompositedPresenter macPresenter &&
+            RenderMode == NativeWebViewRenderMode.Composited &&
+            !_isMacOsCompositedPassthroughActive &&
+            macPresenter.IsSupported)
+        {
+            if (!macPresenter.IsUsingHardwareUnderlay)
+            {
+                TryUpdateNativeControlPosition();
+                _macOSHost?.UpdateLayoutForCurrentMode();
+            }
+
+            macPresenter.NotifyActivity();
+            macPresenter.Update();
+            return;
+        }
+
         TryUpdateNativeControlPosition();
         _macOSHost?.UpdateLayoutForCurrentMode();
 
         if (RenderMode == NativeWebViewRenderMode.Embedded)
+            return;
+
+        if (_isMacOsCompositedPassthroughActive)
             return;
 
         SyncNativeHostCaptureSize();
@@ -1595,11 +1635,29 @@ public class NativeWebView : NativeControlHost, IDisposable
         _macOSHost?.UpdateLayoutForCurrentMode();
         if (_compositedPresenter is not null)
         {
-            StopFramePump();
-            DisposeRenderSurfaces();
-            _compositedPresenter.Update();
-            InvalidateVisual();
-            return;
+            if (_compositedPresenter is MacOSCompositedPresenter macPresenter)
+            {
+                if (RenderMode == NativeWebViewRenderMode.Composited &&
+                    !_isMacOsCompositedPassthroughActive &&
+                    macPresenter.IsSupported)
+                {
+                    StopFramePump();
+                    DisposeRenderSurfaces();
+                    macPresenter.Update();
+                    InvalidateVisual();
+                    return;
+                }
+
+                macPresenter.Update();
+            }
+            else
+            {
+                StopFramePump();
+                DisposeRenderSurfaces();
+                _compositedPresenter.Update();
+                InvalidateVisual();
+                return;
+            }
         }
 
         if (RenderMode == NativeWebViewRenderMode.Embedded)
@@ -1612,6 +1670,18 @@ public class NativeWebView : NativeControlHost, IDisposable
             }
             _isUsingSyntheticFrameSource = false;
 
+            if (forceRefresh)
+            {
+                InvalidateVisual();
+            }
+
+            return;
+        }
+
+        if (_isMacOsCompositedPassthroughActive)
+        {
+            StopFramePump();
+            DisposeRenderSurfaces();
             if (forceRefresh)
             {
                 InvalidateVisual();
@@ -1678,14 +1748,39 @@ public class NativeWebView : NativeControlHost, IDisposable
         _ = CaptureAndRenderFrameAsync();
     }
 
-    private async Task<NativeWebViewRenderFrame?> CaptureAndRenderFrameAsync(CancellationToken cancellationToken = default)
+    private async Task<NativeWebViewRenderFrame?> CaptureAndRenderFrameAsync(
+        CancellationToken cancellationToken = default,
+        bool waitForInFlight = false)
     {
         cancellationToken.ThrowIfCancellationRequested();
 
         if (_frameCaptureInProgress)
         {
-            _renderStatisticsTracker.MarkCaptureSkipped("Frame capture skipped because another capture is already in progress.");
-            return null;
+            if (waitForInFlight && _inFlightFrameCapture is { } inFlight)
+            {
+                NativeWebViewRenderFrame? existing = null;
+                try
+                {
+                    existing = await inFlight.WaitAsync(cancellationToken).ConfigureAwait(true);
+                }
+                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+                {
+                    // The in-flight caller was cancelled; fall through and capture for this caller.
+                }
+
+                if (existing is not null)
+                    return existing;
+                if (_frameCaptureInProgress)
+                {
+                    _renderStatisticsTracker.MarkCaptureSkipped("Frame capture skipped because another capture is already in progress.");
+                    return null;
+                }
+            }
+            else
+            {
+                _renderStatisticsTracker.MarkCaptureSkipped("Frame capture skipped because another capture is already in progress.");
+                return null;
+            }
         }
 
         if (RenderMode == NativeWebViewRenderMode.Embedded)
@@ -1700,6 +1795,23 @@ public class NativeWebView : NativeControlHost, IDisposable
             return null;
         }
 
+        var task = CaptureAndRenderFrameCoreAsync(frameRequest, cancellationToken);
+        _inFlightFrameCapture = task;
+        try
+        {
+            return await task.ConfigureAwait(true);
+        }
+        finally
+        {
+            if (ReferenceEquals(_inFlightFrameCapture, task))
+                _inFlightFrameCapture = null;
+        }
+    }
+
+    private async Task<NativeWebViewRenderFrame?> CaptureAndRenderFrameCoreAsync(
+        NativeWebViewRenderFrameRequest frameRequest,
+        CancellationToken cancellationToken)
+    {
         _frameCaptureInProgress = true;
         _renderStatisticsTracker.MarkCaptureAttempt();
 
@@ -1718,10 +1830,12 @@ public class NativeWebView : NativeControlHost, IDisposable
             _isUsingSyntheticFrameSource = frame.IsSynthetic;
             _renderDiagnosticsMessage = null;
 
-            UpdateCapturedRenderSurface(frame);
+            if (_compositedPresenter?.IsComposited != true)
+                UpdateCapturedRenderSurface(frame);
             _renderStatisticsTracker.MarkCaptureSuccess(frame);
             RaiseRenderFrameCaptured(frame);
-            InvalidateVisual();
+            if (_compositedPresenter?.IsComposited != true)
+                InvalidateVisual();
             return frame;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -1777,10 +1891,15 @@ public class NativeWebView : NativeControlHost, IDisposable
         NativeWebViewRenderFrameRequest frameRequest,
         CancellationToken cancellationToken)
     {
-        if (_macOSHost is not null &&
-            _macOSHost.TryCaptureFrame(renderMode, frameRequest.PixelWidth, frameRequest.PixelHeight, out var hostFrame))
+        if (_macOSHost is not null)
         {
-            return hostFrame;
+            var hostFrame = await _macOSHost
+                .CaptureFrameAsync(renderMode, frameRequest.PixelWidth, frameRequest.PixelHeight, cancellationToken)
+                .ConfigureAwait(false);
+            if (hostFrame is not null)
+            {
+                return hostFrame;
+            }
         }
 
         if (renderMode != NativeWebViewRenderMode.Composited &&

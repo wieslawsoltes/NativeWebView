@@ -20,7 +20,7 @@ title: "macOS"
 ## Platform Engine Capability
 
 - Embedded view
-- Composited rendering through a reusable bitmap
+- GPU-composited rendering (`SharedGpuTexture` via hardware WindowServer underlay by default, with Metal zero-copy / OpenGL snapshot fallback and automatic `CpuBitmap` fallback)
 - Dialog
 - Authentication broker
 - Context menu and zoom
@@ -38,7 +38,12 @@ factory.UseNativeWebViewMacOS();
 
 ## Composition Notes
 
-macOS supports composited hosting paths and passthrough decisions for scenarios such as hardware-accelerated video playback. Review [Render Modes](../rendering/render-modes.md) before forcing capture-based composition across all content types.
+macOS `Composited` mode uses **hardware WindowServer underlay compositing** by default on Avalonia's Metal and OpenGL backends: `WKWebView` runs at full native `alphaValue = 1.0` in a clipped container positioned `NSWindowBelow` Avalonia's transparent `AvnView` (`CAMetalLayer` / `CAOpenGLLayer`), while Avalonia punches an `SKBlendMode.Clear` (or `DstOut` for `Opacity < 1.0`) region so sibling Avalonia overlays (`Border`, `Flyout`, translucent cards, shadows) hardware-blend directly on top of `WKWebView`. A public `NSEvent` local monitor routes mouse, wheel, gesture, and focus events natively to `WKWebView` whenever Avalonia's `InputHitTest` resolves to the `NativeWebView` rather than an overlay above it. This delivers full 60/120 Hz ProMotion scrolling, 4K/HDR & DRM `<video>` playback, and razor-sharp native Retina text with zero snapshot capture overhead.
+
+- For non-translation `RenderTransform` (rotation/skew/scale), explicit `CompositedFrameRateLimit`, overlapping underlays, or when `NATIVEWEBVIEW_MACOS_DISABLE_UNDERLAY=1` is set, macOS automatically switches to async `WKWebView` GPU snapshot composition (`takeSnapshotWithConfiguration:` → zero-copy page-aligned `MTLBuffer`/`MTLTexture` on Metal or direct `GL_TEXTURE_2D` upload on OpenGL), with automatic `CpuBitmap` fallback in Software rendering.
+- `CaptureRenderFrameAsync` and `SaveRenderFrameAsync` use async `takeSnapshotWithConfiguration:` so programmatic frame capture preserves live hardware-accelerated `<video>` in all modes.
+- Set `NATIVEWEBVIEW_MACOS_DISABLE_UNDERLAY=1` to force the GPU texture snapshot path, `NATIVEWEBVIEW_MACOS_DISABLE_ZERO_COPY=1` to force the reusable Metal texture copy path, or `NATIVEWEBVIEW_MACOS_DISABLE_GPU_COMPOSITION=1` to force `CpuBitmap` fallback.
+- `SetCompositedPassthroughOverride(true)` remains available to move `WKWebView` back above Avalonia's view directly. Review [Render Modes](../rendering/render-modes.md) for details.
 
 ## Proxy Notes
 

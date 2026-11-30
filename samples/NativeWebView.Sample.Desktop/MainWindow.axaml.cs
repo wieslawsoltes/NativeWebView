@@ -26,6 +26,7 @@ public partial class MainWindow : Window
     private readonly DispatcherTimer _renderStatusTimer = new() { Interval = TimeSpan.FromSeconds(1) };
     private long _lastRenderStatusTime;
     private long _lastNativeFrameCount;
+    private long _lastCompositedCaptureNotifications;
     private NativeWebViewFrameTransport _lastFrameTransport;
     private NativeWebDialog? _dialog;
     private LocalDownloadTestServer? _downloadTestServer;
@@ -1549,15 +1550,27 @@ public partial class MainWindow : Window
         var count = transport == NativeWebViewFrameTransport.SharedGpuTexture
             ? statistics.CompositedSurfaceUpdateCount
             : statistics.NativeFrameCount;
+        var captureNotifications = statistics.CompositedCaptureNotificationCount;
+        var deltaCaptureNotifications = _lastFrameTransport == transport
+            ? Math.Max(0, captureNotifications - _lastCompositedCaptureNotifications)
+            : captureNotifications;
         var time = Stopwatch.GetTimestamp();
         var elapsedSeconds = Stopwatch.GetElapsedTime(_lastRenderStatusTime, time).TotalSeconds;
         var framesPerSecond = _lastFrameTransport == transport && elapsedSeconds > 0
             ? Math.Max(0, count - _lastNativeFrameCount) / elapsedSeconds : 0;
         _lastRenderStatusTime = time;
         _lastNativeFrameCount = count;
+        _lastCompositedCaptureNotifications = captureNotifications;
         _lastFrameTransport = transport;
+        var isMacOsHardwareUnderlay = OperatingSystem.IsMacOS() &&
+            transport == NativeWebViewFrameTransport.SharedGpuTexture &&
+            WebViewControl.CompositedFrameRateLimit is null &&
+            deltaCaptureNotifications == 0 &&
+            !string.Equals(Environment.GetEnvironmentVariable("NATIVEWEBVIEW_MACOS_DISABLE_UNDERLAY"), "1", StringComparison.Ordinal);
         RenderModeStatusTextBlock.Text = transport != NativeWebViewFrameTransport.None
-            ? FormattableString.Invariant($"Composited · {transport} · {framesPerSecond:F1} updates/s")
+            ? (isMacOsHardwareUnderlay
+                ? $"Composited · {transport} · Hardware Layer (native refresh)"
+                : FormattableString.Invariant($"Composited · {transport} · {framesPerSecond:F1} updates/s"))
             : WebViewControl.RenderDiagnosticsMessage ?? WebViewControl.RenderMode.ToString();
     }
 
@@ -1565,7 +1578,7 @@ public partial class MainWindow : Window
     {
         RunWebViewAction($"Change Render FPS ({delta:+#;-#;0})", () =>
         {
-            if (WebViewControl.Platform == NativeWebViewPlatform.Windows &&
+            if (WebViewControl.FrameTransport == NativeWebViewFrameTransport.SharedGpuTexture &&
                 WebViewControl.RenderMode == NativeWebViewRenderMode.Composited)
             {
                 var limit = Math.Clamp((WebViewControl.CompositedFrameRateLimit ?? 60) + delta, 1, 60);
