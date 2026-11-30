@@ -126,10 +126,12 @@ internal sealed class MacOSNativeWebViewHost : IDisposable, INativeNavigationSta
         public static readonly IntPtr NSDictionaryClass = ObjC.GetClass("NSDictionary");
         public static readonly IntPtr NSBitmapImageRepClass = ObjC.GetClass("NSBitmapImageRep");
         public static readonly IntPtr NSImageClass = ObjC.GetClass("NSImage");
+        public static readonly IntPtr NSNumberClass = ObjC.GetClass("NSNumber");
         public static readonly IntPtr NSUUIDClass = ObjC.GetClass("NSUUID");
         public static readonly IntPtr NSStringClass = ObjC.GetClass("NSString");
         public static readonly IntPtr NSMenuItemClass = ObjC.GetClass("NSMenuItem");
         public static readonly IntPtr NSMenuClass = ObjC.GetClass("NSMenu");
+        public static readonly IntPtr NSViewClass = ObjC.GetClass("NSView");
         public static readonly IntPtr NSURLClass = ObjC.GetClass("NSURL");
         public static readonly IntPtr NSURLRequestClass = ObjC.GetClass("NSURLRequest");
         public static readonly IntPtr NSApplicationClass = ObjC.GetClass("NSApplication");
@@ -177,6 +179,8 @@ internal sealed class MacOSNativeWebViewHost : IDisposable, INativeNavigationSta
         public static readonly IntPtr SelEvaluateJavaScriptCompletionHandler = ObjC.GetSelector("evaluateJavaScript:completionHandler:");
         public static readonly IntPtr SelTakeSnapshotWithConfigurationCompletionHandler = ObjC.GetSelector("takeSnapshotWithConfiguration:completionHandler:");
         public static readonly IntPtr SelSetAfterScreenUpdates = ObjC.GetSelector("setAfterScreenUpdates:");
+        public static readonly IntPtr SelSetSnapshotWidth = ObjC.GetSelector("setSnapshotWidth:");
+        public static readonly IntPtr SelInitWithDouble = ObjC.GetSelector("initWithDouble:");
         public static readonly IntPtr SelCgImageForProposedRectContextHints = ObjC.GetSelector("CGImageForProposedRect:context:hints:");
         public static readonly IntPtr SelName = ObjC.GetSelector("name");
         public static readonly IntPtr SelDataWithJsonObjectOptionsError = ObjC.GetSelector("dataWithJSONObject:options:error:");
@@ -197,6 +201,10 @@ internal sealed class MacOSNativeWebViewHost : IDisposable, INativeNavigationSta
         public static readonly IntPtr SelDataWithPdfInsideRect = ObjC.GetSelector("dataWithPDFInsideRect:");
         public static readonly IntPtr SelWriteToFileAtomically = ObjC.GetSelector("writeToFile:atomically:");
         public static readonly IntPtr SelSetHidden = ObjC.GetSelector("setHidden:");
+        public static readonly IntPtr SelIsHidden = ObjC.GetSelector("isHidden");
+        public static readonly IntPtr SelContentView = ObjC.GetSelector("contentView");
+        public static readonly IntPtr SelFirstResponder = ObjC.GetSelector("firstResponder");
+        public static readonly IntPtr SelIsDescendantOf = ObjC.GetSelector("isDescendantOf:");
         public static readonly IntPtr SelSetNeedsDisplay = ObjC.GetSelector("setNeedsDisplay:");
         public static readonly IntPtr SelDisplayIfNeeded = ObjC.GetSelector("displayIfNeeded");
         public static readonly IntPtr SelSetFrame = ObjC.GetSelector("setFrame:");
@@ -283,8 +291,12 @@ internal sealed class MacOSNativeWebViewHost : IDisposable, INativeNavigationSta
     private readonly PendingNativeOperationRegistry<SnapshotCaptureContext> _pendingSnapshotCaptures = new();
     private readonly PendingNativeOperationRegistry<RawSnapshotCaptureContext> _pendingRawSnapshotCaptures = new();
     private IntPtr _fastSnapshotConfigurationHandle;
+    private IntPtr _scaledSnapshotConfigurationHandle;
+    private double _scaledSnapshotWidth;
     private IntPtr _embeddedParentHandle;
     private IntPtr _embeddedSuperviewHandle;
+    private IntPtr _underlayAvnViewHandle;
+    private IntPtr _underlayContentViewHandle;
     private bool _isUnderlayActive;
     private long _captureFrameSequence;
     private int _snapshotGeneration;
@@ -367,6 +379,11 @@ internal sealed class MacOSNativeWebViewHost : IDisposable, INativeNavigationSta
 
     internal bool IsCompositedPassthroughEnabled => _compositedPassthroughEnabled;
 
+    internal bool IsInputEnabled { get; set; } = true;
+
+    internal bool SuppressCompositedInput =>
+        !IsInputEnabled && _renderMode != NativeWebViewRenderMode.Embedded && !_compositedPassthroughEnabled;
+
     public double ZoomFactor => _zoomFactor;
 
     public event EventHandler<NativeWebViewNavigationStartedEventArgs>? NavigationStarted;
@@ -418,6 +435,8 @@ internal sealed class MacOSNativeWebViewHost : IDisposable, INativeNavigationSta
         }
 
         _isUnderlayActive = false;
+        _underlayAvnViewHandle = IntPtr.Zero;
+        _underlayContentViewHandle = IntPtr.Zero;
         if (_embeddedSuperviewHandle != IntPtr.Zero)
         {
             if (ObjC.SendIntPtr(_embeddedSuperviewHandle, NativeSymbols.SelWindow) != IntPtr.Zero)
@@ -429,6 +448,65 @@ internal sealed class MacOSNativeWebViewHost : IDisposable, INativeNavigationSta
         if (ViewHandle != IntPtr.Zero)
         {
             ObjC.SendVoid(ViewHandle, NativeSymbols.SelRemoveFromSuperview);
+        }
+    }
+
+    internal bool HideNativeInputWrapper(IMacOSTopLevelPlatformHandle owner)
+    {
+        if (!ObjC.IsMainThread() || _disposed || owner.NSWindow == IntPtr.Zero)
+            return false;
+
+        var contentView = ObjC.SendIntPtr(owner.NSWindow, NativeSymbols.SelContentView);
+        IntPtr candidate = IntPtr.Zero;
+        if (_embeddedSuperviewHandle != IntPtr.Zero &&
+            _embeddedSuperviewHandle != owner.NSView &&
+            _embeddedSuperviewHandle != contentView &&
+            ObjC.SendIntPtr(_embeddedSuperviewHandle, NativeSymbols.SelWindow) == owner.NSWindow)
+        {
+            candidate = _embeddedSuperviewHandle;
+        }
+        else if (!_isUnderlayActive && ViewHandle != IntPtr.Zero)
+        {
+            var currentSuperview = ObjC.SendIntPtr(ViewHandle, NativeSymbols.SelSuperview);
+            if (currentSuperview != IntPtr.Zero &&
+                currentSuperview != owner.NSView &&
+                currentSuperview != contentView &&
+                ObjC.SendIntPtr(currentSuperview, NativeSymbols.SelWindow) == owner.NSWindow)
+            {
+                candidate = currentSuperview;
+            }
+        }
+
+        if (candidate == IntPtr.Zero &&
+            _embeddedParentHandle != IntPtr.Zero &&
+            _embeddedParentHandle != owner.NSView &&
+            _embeddedParentHandle != contentView &&
+            ObjC.SendIntPtr(_embeddedParentHandle, NativeSymbols.SelWindow) == owner.NSWindow)
+        {
+            candidate = _embeddedParentHandle;
+        }
+
+        if (candidate == IntPtr.Zero)
+            return false;
+
+        // A transparent NSView can still intercept AppKit events. Hide the attachment while WebKit captures frames.
+        if (!ObjC.SendBool(candidate, NativeSymbols.SelIsHidden))
+            ObjC.SendVoidByte(candidate, NativeSymbols.SelSetHidden, 1);
+        return true;
+    }
+
+    internal static void RestoreAvaloniaFocus(IntPtr webView, IntPtr window, IntPtr avaloniaView)
+    {
+        if (!ObjC.IsMainThread() || webView == IntPtr.Zero || window == IntPtr.Zero || avaloniaView == IntPtr.Zero)
+            return;
+
+        var responder = ObjC.SendIntPtr(window, NativeSymbols.SelFirstResponder);
+        if (responder == webView ||
+            (responder != IntPtr.Zero && responder != avaloniaView &&
+             ObjC.SendBoolIntPtr(responder, NativeSymbols.SelIsKindOfClass, NativeSymbols.NSViewClass) &&
+             ObjC.SendBoolIntPtr(responder, NativeSymbols.SelIsDescendantOf, webView)))
+        {
+            _ = ObjC.SendBoolIntPtr(window, NativeSymbols.SelMakeFirstResponder, avaloniaView);
         }
     }
 
@@ -482,6 +560,8 @@ internal sealed class MacOSNativeWebViewHost : IDisposable, INativeNavigationSta
         }
 
         _isUnderlayActive = true;
+        _underlayAvnViewHandle = avnViewHandle;
+        _underlayContentViewHandle = contentViewHandle;
 
         // Keep NativeControlHost's wrapper NSView (which sits above AvnView) hidden so it
         // never intercepts hits intended for Avalonia overlays layered on top of WKWebView.
@@ -513,6 +593,10 @@ internal sealed class MacOSNativeWebViewHost : IDisposable, INativeNavigationSta
             return;
 
         _isUnderlayActive = false;
+        var avnViewHandle = _underlayAvnViewHandle;
+        var contentViewHandle = _underlayContentViewHandle;
+        _underlayAvnViewHandle = IntPtr.Zero;
+        _underlayContentViewHandle = IntPtr.Zero;
         var embeddedWrapper = _embeddedSuperviewHandle;
         _embeddedSuperviewHandle = IntPtr.Zero;
         try
@@ -538,9 +622,9 @@ internal sealed class MacOSNativeWebViewHost : IDisposable, INativeNavigationSta
                     ObjC.SendVoid(ViewHandle, NativeSymbols.SelRelease);
                 }
 
-                // Only unhide NativeControlHost's own wrapper NSView (never AvnView) and respect visibility.
-                if (restoreParent == embeddedWrapper)
-                    ObjC.SendVoidByte(restoreParent, NativeSymbols.SelSetHidden, showRestoredView ? (byte)0 : (byte)1);
+                // Only unhide NativeControlHost's own wrapper NSView (never AvnView or contentView) and respect visibility.
+                if (restoreParent != avnViewHandle && restoreParent != contentViewHandle)
+                    ObjC.SendVoidByte(restoreParent, NativeSymbols.SelSetHidden, showRestoredView && !SuppressCompositedInput ? (byte)0 : (byte)1);
 
                 ObjC.SendVoidNUInt(ViewHandle, NativeSymbols.SelSetAutoresizingMask, NSViewWidthSizable | NSViewHeightSizable);
                 RestoreEmbeddedFrame();
@@ -582,8 +666,7 @@ internal sealed class MacOSNativeWebViewHost : IDisposable, INativeNavigationSta
         }
         else if (!_isUnderlayActive)
         {
-            // AppKit skips hit-testing for near-zero alpha values; keep a faint overlay so
-            // mouse/keyboard continue to target the WKWebView in snapshot-composited modes.
+            // A faint native view supplies input when snapshot composition is interactive.
             ObjC.SendVoidByte(ViewHandle, NativeSymbols.SelSetHidden, 0);
             ObjC.SendVoidDouble(ViewHandle, NativeSymbols.SelSetAlphaValue, ResolveCompositedOverlayAlpha());
             TryMakeFirstResponder();
@@ -1060,6 +1143,7 @@ internal sealed class MacOSNativeWebViewHost : IDisposable, INativeNavigationSta
         var webMessageBridgeNameHandle = _webMessageBridgeNameHandle;
         var userContentControllerHandle = _userContentControllerHandle;
         var fastSnapshotConfigHandle = _fastSnapshotConfigurationHandle;
+        var scaledSnapshotConfigHandle = _scaledSnapshotConfigurationHandle;
         var embeddedSuperviewHandle = _embeddedSuperviewHandle;
         var viewHandle = ViewHandle;
         var scriptEvaluations = _pendingScriptEvaluationBlocks.Values.ToArray();
@@ -1074,8 +1158,11 @@ internal sealed class MacOSNativeWebViewHost : IDisposable, INativeNavigationSta
         _webMessageBridgeNameHandle = IntPtr.Zero;
         _userContentControllerHandle = IntPtr.Zero;
         _fastSnapshotConfigurationHandle = IntPtr.Zero;
+        _scaledSnapshotConfigurationHandle = IntPtr.Zero;
         _embeddedParentHandle = IntPtr.Zero;
         _embeddedSuperviewHandle = IntPtr.Zero;
+        _underlayAvnViewHandle = IntPtr.Zero;
+        _underlayContentViewHandle = IntPtr.Zero;
         _isUnderlayActive = false;
         ViewHandle = IntPtr.Zero;
         _pendingScriptEvaluationBlocks.Clear();
@@ -1106,6 +1193,8 @@ internal sealed class MacOSNativeWebViewHost : IDisposable, INativeNavigationSta
             cleanup.Register(() => ObjC.SendVoid(webMessageBridgeNameHandle, NativeSymbols.SelRelease));
         if (fastSnapshotConfigHandle != IntPtr.Zero)
             cleanup.Register(() => ObjC.SendVoid(fastSnapshotConfigHandle, NativeSymbols.SelRelease));
+        if (scaledSnapshotConfigHandle != IntPtr.Zero)
+            cleanup.Register(() => ObjC.SendVoid(scaledSnapshotConfigHandle, NativeSymbols.SelRelease));
         if (embeddedSuperviewHandle != IntPtr.Zero)
             cleanup.Register(() => ObjC.SendVoid(embeddedSuperviewHandle, NativeSymbols.SelRelease));
         if (userContentControllerHandle != IntPtr.Zero)
@@ -1471,19 +1560,19 @@ internal sealed class MacOSNativeWebViewHost : IDisposable, INativeNavigationSta
                 : null);
     }
 
-    internal Task<MacOSRawSnapshot?> CaptureRawSnapshotAsync(CancellationToken cancellationToken)
+    internal Task<MacOSRawSnapshot?> CaptureRawSnapshotAsync(CancellationToken cancellationToken, double snapshotWidthInPoints = 0d)
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (_disposed || ViewHandle == IntPtr.Zero)
             return Task.FromResult<MacOSRawSnapshot?>(null);
 
         if (Dispatcher.UIThread.CheckAccess())
-            return CaptureRawSnapshotOnUiThreadAsync(cancellationToken);
+            return CaptureRawSnapshotOnUiThreadAsync(cancellationToken, snapshotWidthInPoints);
 
-        return Dispatcher.UIThread.InvokeAsync(() => CaptureRawSnapshotOnUiThreadAsync(cancellationToken));
+        return Dispatcher.UIThread.InvokeAsync(() => CaptureRawSnapshotOnUiThreadAsync(cancellationToken, snapshotWidthInPoints));
     }
 
-    private Task<MacOSRawSnapshot?> CaptureRawSnapshotOnUiThreadAsync(CancellationToken cancellationToken)
+    private Task<MacOSRawSnapshot?> CaptureRawSnapshotOnUiThreadAsync(CancellationToken cancellationToken, double snapshotWidthInPoints)
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (_disposed ||
@@ -1500,7 +1589,7 @@ internal sealed class MacOSNativeWebViewHost : IDisposable, INativeNavigationSta
         if (bounds.Size.Width <= 0 || bounds.Size.Height <= 0)
             return Task.FromResult<MacOSRawSnapshot?>(null);
 
-        var snapshotConfig = EnsureFastSnapshotConfiguration();
+        var snapshotConfig = GetFastSnapshotConfiguration(snapshotWidthInPoints);
         var context = new RawSnapshotCaptureContext(this, Volatile.Read(ref _snapshotGeneration), cancellationToken);
         IntPtr block = IntPtr.Zero;
         try
@@ -1557,11 +1646,53 @@ internal sealed class MacOSNativeWebViewHost : IDisposable, INativeNavigationSta
         }
     }
 
-    private IntPtr EnsureFastSnapshotConfiguration()
+    private IntPtr GetFastSnapshotConfiguration(double snapshotWidthInPoints)
     {
-        if (_fastSnapshotConfigurationHandle != IntPtr.Zero)
+        if (!double.IsFinite(snapshotWidthInPoints) || snapshotWidthInPoints < 1d)
+        {
+            if (_fastSnapshotConfigurationHandle == IntPtr.Zero)
+                _fastSnapshotConfigurationHandle = CreateFastSnapshotConfiguration();
             return _fastSnapshotConfigurationHandle;
+        }
 
+        if (_scaledSnapshotConfigurationHandle == IntPtr.Zero)
+        {
+            _scaledSnapshotConfigurationHandle = CreateFastSnapshotConfiguration();
+            _scaledSnapshotWidth = 0d;
+            if (_scaledSnapshotConfigurationHandle == IntPtr.Zero)
+                return IntPtr.Zero;
+        }
+
+        if (_scaledSnapshotWidth == snapshotWidthInPoints)
+            return _scaledSnapshotConfigurationHandle;
+
+        if (NativeSymbols.NSNumberClass != IntPtr.Zero &&
+            ObjC.SendBoolIntPtr(_scaledSnapshotConfigurationHandle, NativeSymbols.SelRespondsToSelector, NativeSymbols.SelSetSnapshotWidth))
+        {
+            var numberAlloc = ObjC.SendIntPtr(NativeSymbols.NSNumberClass, NativeSymbols.SelAlloc);
+            if (numberAlloc != IntPtr.Zero)
+            {
+                var width = ObjC.SendIntPtrDouble(numberAlloc, NativeSymbols.SelInitWithDouble, snapshotWidthInPoints);
+                if (width != IntPtr.Zero)
+                {
+                    try
+                    {
+                        ObjC.SendVoidIntPtr(_scaledSnapshotConfigurationHandle, NativeSymbols.SelSetSnapshotWidth, width);
+                    }
+                    finally
+                    {
+                        ObjC.SendVoid(width, NativeSymbols.SelRelease);
+                    }
+                }
+            }
+        }
+
+        _scaledSnapshotWidth = snapshotWidthInPoints;
+        return _scaledSnapshotConfigurationHandle;
+    }
+
+    private static IntPtr CreateFastSnapshotConfiguration()
+    {
         if (NativeSymbols.WKSnapshotConfigurationClass == IntPtr.Zero)
             return IntPtr.Zero;
 
@@ -1575,7 +1706,6 @@ internal sealed class MacOSNativeWebViewHost : IDisposable, INativeNavigationSta
         // without forcing an extra synchronous layout/commit cycle (macOS 10.15+).
         if (ObjC.SendBoolIntPtr(config, NativeSymbols.SelRespondsToSelector, NativeSymbols.SelSetAfterScreenUpdates))
             ObjC.SendVoidByte(config, NativeSymbols.SelSetAfterScreenUpdates, 0);
-        _fastSnapshotConfigurationHandle = config;
         return config;
     }
 
@@ -3693,6 +3823,9 @@ internal sealed class MacOSNativeWebViewHost : IDisposable, INativeNavigationSta
 
     private void TryMakeFirstResponder()
     {
+        if (!IsInputEnabled)
+            return;
+
         var window = ObjC.SendIntPtr(ViewHandle, NativeSymbols.SelWindow);
         if (window == IntPtr.Zero)
         {
@@ -4966,12 +5099,15 @@ internal sealed class MacOSNativeWebViewHost : IDisposable, INativeNavigationSta
 
         private static readonly Lazy<IntPtr> ViewClass = new(CreateViewClass);
         private static readonly PerformKeyEquivalentDelegate PerformKeyEquivalentCallback = PerformKeyEquivalent;
+        private static readonly AcceptsFirstResponderDelegate AcceptsFirstResponderCallback = AcceptsFirstResponder;
+        private static readonly MouseEventDelegate KeyDownCallback = KeyDown;
         private static readonly ViewDidMoveToWindowDelegate ViewDidMoveToWindowCallback = ViewDidMoveToWindow;
         private static readonly SetPageZoomDelegate SetPageZoomCallback = SetPageZoom;
         private static readonly AcceptsFirstMouseDelegate AcceptsFirstMouseCallback = AcceptsFirstMouse;
         private static readonly MouseEventDelegate MouseDownCallback = MouseDown;
         private static readonly MouseEventDelegate RightMouseDownCallback = RightMouseDown;
         private static readonly MouseEventDelegate OtherMouseDownCallback = OtherMouseDown;
+        private static readonly MouseEventDelegate ScrollWheelCallback = ScrollWheel;
         private static readonly MenuForEventDelegate MenuForEventCallback = MenuForEvent;
         private static readonly MenuEventDelegate WillOpenMenuCallback = WillOpenMenu;
         private static readonly MenuEventDelegate DidCloseMenuCallback = DidCloseMenu;
@@ -5002,6 +5138,16 @@ internal sealed class MacOSNativeWebViewHost : IDisposable, INativeNavigationSta
                 "c@:@");
             AddMethod(
                 classHandle,
+                "acceptsFirstResponder",
+                AcceptsFirstResponderCallback,
+                "c@:");
+            AddMethod(
+                classHandle,
+                "keyDown:",
+                KeyDownCallback,
+                "v@:@");
+            AddMethod(
+                classHandle,
                 "viewDidMoveToWindow",
                 ViewDidMoveToWindowCallback,
                 "v@:");
@@ -5030,6 +5176,7 @@ internal sealed class MacOSNativeWebViewHost : IDisposable, INativeNavigationSta
                 "otherMouseDown:",
                 OtherMouseDownCallback,
                 "v@:@");
+            AddMethod(classHandle, "scrollWheel:", ScrollWheelCallback, "v@:@");
             AddMethod(
                 classHandle,
                 "menuForEvent:",
@@ -5071,6 +5218,9 @@ internal sealed class MacOSNativeWebViewHost : IDisposable, INativeNavigationSta
 
         private static byte PerformKeyEquivalent(IntPtr self, IntPtr selector, IntPtr eventHandle)
         {
+            if (GetOwner(self) is { IsInputEnabled: false })
+                return 0;
+
             if (IsQuitKeyEquivalent(eventHandle))
             {
                 var application = ObjC.SendIntPtr(NativeSymbols.NSApplicationClass, NativeSymbols.SelSharedApplication);
@@ -5082,6 +5232,22 @@ internal sealed class MacOSNativeWebViewHost : IDisposable, INativeNavigationSta
             }
 
             return ObjC.SendSuperBoolIntPtr(self, NativeSymbols.WKWebViewClass, selector, eventHandle) ? (byte)1 : (byte)0;
+        }
+
+        private static byte AcceptsFirstResponder(IntPtr self, IntPtr selector)
+        {
+            if (GetOwner(self) is { IsInputEnabled: false })
+                return 0;
+
+            return ObjC.SendSuperBool(self, NativeSymbols.WKWebViewClass, selector) ? (byte)1 : (byte)0;
+        }
+
+        private static void KeyDown(IntPtr self, IntPtr selector, IntPtr eventHandle)
+        {
+            if (GetOwner(self) is { IsInputEnabled: false })
+                return;
+
+            ObjC.SendSuperVoidIntPtr(self, NativeSymbols.WKWebViewClass, selector, eventHandle);
         }
 
         private static void ViewDidMoveToWindow(IntPtr self, IntPtr selector)
@@ -5107,31 +5273,53 @@ internal sealed class MacOSNativeWebViewHost : IDisposable, INativeNavigationSta
         {
             _ = selector;
             _ = eventHandle;
+            if (GetOwner(self) is { IsInputEnabled: false })
+                return 0;
+
             GetOwner(self)?.NotifyNativeFocus();
             return 1;
         }
 
         private static void MouseDown(IntPtr self, IntPtr selector, IntPtr eventHandle)
         {
-            GetOwner(self)?.NotifyNativeFocus();
+            var owner = GetOwner(self);
+            if (owner is { IsInputEnabled: false })
+                return;
+
+            owner?.NotifyNativeFocus();
             ObjC.SendSuperVoidIntPtr(self, NativeSymbols.WKWebViewClass, selector, eventHandle);
         }
 
         private static void RightMouseDown(IntPtr self, IntPtr selector, IntPtr eventHandle)
         {
-            GetOwner(self)?.NotifyNativeFocus();
+            var owner = GetOwner(self);
+            if (owner is { IsInputEnabled: false })
+                return;
+
+            owner?.NotifyNativeFocus();
             ObjC.SendSuperVoidIntPtr(self, NativeSymbols.WKWebViewClass, selector, eventHandle);
         }
 
         private static void OtherMouseDown(IntPtr self, IntPtr selector, IntPtr eventHandle)
         {
-            GetOwner(self)?.NotifyNativeFocus();
+            var owner = GetOwner(self);
+            if (owner is { IsInputEnabled: false })
+                return;
+
+            owner?.NotifyNativeFocus();
             ObjC.SendSuperVoidIntPtr(self, NativeSymbols.WKWebViewClass, selector, eventHandle);
+        }
+
+        private static void ScrollWheel(IntPtr self, IntPtr selector, IntPtr eventHandle)
+        {
+            // AppKit can forward an Avalonia wheel event through the native responder chain.
+            if (GetOwner(self) is not { IsInputEnabled: false })
+                ObjC.SendSuperVoidIntPtr(self, NativeSymbols.WKWebViewClass, selector, eventHandle);
         }
 
         private static IntPtr MenuForEvent(IntPtr self, IntPtr selector, IntPtr eventHandle)
         {
-            if (GetOwner(self) is not { _disposed: false, IsContextMenuEnabled: true })
+            if (GetOwner(self) is not { _disposed: false, IsContextMenuEnabled: true, IsInputEnabled: true })
                 return IntPtr.Zero;
             var menu = ObjC.SendSuperIntPtrIntPtr(self, NativeSymbols.WKWebViewClass, selector, eventHandle);
             if (menu != IntPtr.Zero)
@@ -5240,6 +5428,9 @@ internal sealed class MacOSNativeWebViewHost : IDisposable, INativeNavigationSta
 
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         private delegate byte PerformKeyEquivalentDelegate(IntPtr self, IntPtr selector, IntPtr eventHandle);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate byte AcceptsFirstResponderDelegate(IntPtr self, IntPtr selector);
 
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         private delegate void ViewDidMoveToWindowDelegate(IntPtr self, IntPtr selector);
@@ -6480,6 +6671,9 @@ internal sealed class MacOSNativeWebViewHost : IDisposable, INativeNavigationSta
         private static extern IntPtr objc_msgSend_IntPtr_IntPtr(IntPtr receiver, IntPtr selector, IntPtr arg1);
 
         [DllImport("/usr/lib/libobjc.A.dylib", EntryPoint = "objc_msgSend")]
+        private static extern IntPtr objc_msgSend_IntPtr_Double(IntPtr receiver, IntPtr selector, double arg1);
+
+        [DllImport("/usr/lib/libobjc.A.dylib", EntryPoint = "objc_msgSend")]
         private static extern IntPtr objc_msgSend_IntPtr_IntPtr_NUInt(IntPtr receiver, IntPtr selector, IntPtr arg1, nuint arg2);
 
         [DllImport("/usr/lib/libobjc.A.dylib", EntryPoint = "objc_msgSend")]
@@ -6557,6 +6751,9 @@ internal sealed class MacOSNativeWebViewHost : IDisposable, INativeNavigationSta
         private static extern double objc_msgSend_Double(IntPtr receiver, IntPtr selector);
 
         [DllImport("/usr/lib/libobjc.A.dylib", EntryPoint = "objc_msgSendSuper")]
+        private static extern byte objc_msgSendSuper_Byte(ref ObjCSuper super, IntPtr selector);
+
+        [DllImport("/usr/lib/libobjc.A.dylib", EntryPoint = "objc_msgSendSuper")]
         private static extern byte objc_msgSendSuper_Byte_IntPtr(ref ObjCSuper super, IntPtr selector, IntPtr arg1);
 
         [DllImport("/usr/lib/libobjc.A.dylib", EntryPoint = "objc_msgSendSuper")]
@@ -6631,6 +6828,11 @@ internal sealed class MacOSNativeWebViewHost : IDisposable, INativeNavigationSta
         public static IntPtr SendIntPtrIntPtr(IntPtr receiver, IntPtr selector, IntPtr arg1)
         {
             return objc_msgSend_IntPtr_IntPtr(receiver, selector, arg1);
+        }
+
+        public static IntPtr SendIntPtrDouble(IntPtr receiver, IntPtr selector, double arg1)
+        {
+            return objc_msgSend_IntPtr_Double(receiver, selector, arg1);
         }
 
         public static IntPtr SendIntPtrIntPtrNUInt(IntPtr receiver, IntPtr selector, IntPtr arg1, nuint arg2)
@@ -6721,6 +6923,12 @@ internal sealed class MacOSNativeWebViewHost : IDisposable, INativeNavigationSta
         public static bool SendBoolIntPtrBool(IntPtr receiver, IntPtr selector, IntPtr arg1, bool arg2)
         {
             return objc_msgSend_Byte_IntPtr_Byte(receiver, selector, arg1, arg2 ? (byte)1 : (byte)0) != 0;
+        }
+
+        public static bool SendSuperBool(IntPtr receiver, IntPtr superClass, IntPtr selector)
+        {
+            var super = new ObjCSuper(receiver, superClass);
+            return objc_msgSendSuper_Byte(ref super, selector) != 0;
         }
 
         public static bool SendSuperBoolIntPtr(IntPtr receiver, IntPtr superClass, IntPtr selector, IntPtr arg1)

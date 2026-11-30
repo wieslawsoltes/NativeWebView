@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Avalonia;
 using NativeWebView.Interop;
@@ -14,6 +16,7 @@ namespace NativeWebView.Controls;
 internal sealed class MacOSUnderlayHost : IDisposable
 {
     private const nint NSWindowBelow = -1;
+    private const nuint NSWindowOcclusionStateVisible = 1u << 1;
 
     private const ulong EventTypeLeftMouseDown = 1;
     private const ulong EventTypeLeftMouseUp = 2;
@@ -30,6 +33,10 @@ internal sealed class MacOSUnderlayHost : IDisposable
     private const ulong EventTypeOtherMouseDragged = 27;
     private const ulong EventTypeMagnify = 30;
     private const ulong EventTypeSmartMagnify = 32;
+    private const nuint ScrollPhaseBegan = 1u << 0;
+    private const nuint ScrollPhaseEnded = 1u << 3;
+    private const nuint ScrollPhaseCancelled = 1u << 4;
+    private const nuint ScrollPhaseMayBegin = 1u << 5;
 
     private const ulong MonitoredEventMask =
         (1UL << (int)EventTypeLeftMouseDown) |
@@ -55,6 +62,7 @@ internal sealed class MacOSUnderlayHost : IDisposable
     private readonly Func<Point, bool> _isPointTargetingWebView;
     private readonly Func<IntPtr> _getWebViewHandle;
     private readonly Func<double> _getClientHeight;
+    private readonly Action? _onNativeActivity;
 
     private IntPtr _containerViewHandle;
     private IntPtr _activeMouseTarget;
@@ -68,6 +76,7 @@ internal sealed class MacOSUnderlayHost : IDisposable
     private bool _layerMasksApplied;
     private bool _pointerOverWebView;
     private bool _registeredInMonitor;
+    private bool _inputEnabled = true;
     private bool _isActive;
     private int _disposeState;
 
@@ -80,7 +89,8 @@ internal sealed class MacOSUnderlayHost : IDisposable
         bool layerMasksApplied,
         Func<Point, bool> isPointTargetingWebView,
         Func<IntPtr> getWebViewHandle,
-        Func<double> getClientHeight)
+        Func<double> getClientHeight,
+        Action? onNativeActivity)
     {
         _windowHandle = windowHandle;
         _contentViewHandle = contentViewHandle;
@@ -91,11 +101,49 @@ internal sealed class MacOSUnderlayHost : IDisposable
         _isPointTargetingWebView = isPointTargetingWebView;
         _getWebViewHandle = getWebViewHandle;
         _getClientHeight = getClientHeight;
+        _onNativeActivity = onNativeActivity;
     }
 
     public IntPtr ContainerViewHandle => _containerViewHandle;
 
     public bool IsActive => _isActive && Volatile.Read(ref _disposeState) == 0;
+
+    public bool IsWindowOccluded =>
+        Volatile.Read(ref _disposeState) != 0 ||
+        _windowHandle == IntPtr.Zero ||
+        !Native.IsMainThread() ||
+        (Native.SendNUInt(_windowHandle, Native.SelOcclusionState) & NSWindowOcclusionStateVisible) == 0;
+
+    public bool WouldOverlapActiveSibling(Point originInTopLevel, Size controlSize, Rect? effectiveViewport)
+    {
+        if (Volatile.Read(ref _disposeState) != 0 || _windowHandle == IntPtr.Zero)
+            return false;
+
+        if (!TryComputeUnderlayGeometry(
+                originInTopLevel.X,
+                originInTopLevel.Y,
+                controlSize.Width,
+                controlSize.Height,
+                effectiveViewport,
+                out var geom))
+        {
+            return false;
+        }
+
+        var nextBoundsInTopLevel = new Rect(
+            geom.ContainerTopLevelX,
+            geom.ContainerTopLevelY,
+            geom.ContainerWidth,
+            geom.ContainerHeight);
+        return WindowEventRouter.HasOverlappingActiveSibling(_windowHandle, this, nextBoundsInTopLevel);
+    }
+
+    internal static bool IsScrollGestureStart(nuint phase, nuint momentum) =>
+        momentum == 0 && (phase == 0 || (phase & (ScrollPhaseBegan | ScrollPhaseMayBegin)) != 0);
+
+    internal static bool IsScrollGestureTerminal(nuint phase, nuint momentum) =>
+        (momentum & (ScrollPhaseEnded | ScrollPhaseCancelled)) != 0 ||
+        (momentum == 0 && (phase & ScrollPhaseCancelled) != 0);
 
     /// <summary>
     /// Computes clipped underlay container bounds (in Avalonia TopLevel DIP coordinates) and
@@ -146,7 +194,8 @@ internal sealed class MacOSUnderlayHost : IDisposable
         IntPtr windowHandle,
         Func<Point, bool> isPointTargetingWebView,
         Func<IntPtr> getWebViewHandle,
-        Func<double> getClientHeight)
+        Func<double> getClientHeight,
+        Action? onNativeActivity = null)
     {
         if (!OperatingSystem.IsMacOS() || windowHandle == IntPtr.Zero || !Native.IsMainThread())
             return null;
@@ -202,7 +251,8 @@ internal sealed class MacOSUnderlayHost : IDisposable
             layerMasksApplied,
             isPointTargetingWebView,
             getWebViewHandle,
-            getClientHeight);
+            getClientHeight,
+            onNativeActivity);
     }
 
     public bool UpdateLayout(
@@ -303,6 +353,14 @@ internal sealed class MacOSUnderlayHost : IDisposable
             Native.SendVoidByte(_containerViewHandle, Native.SelSetHidden, 0);
         }
 
+        // Register the AvnView hitTest: passthrough hook and mark active BEFORE reparenting WKWebView
+        // into the underlay container so AppKit's tracking-area manager evaluates WKMouseTrackingObserver
+        // through AvnView immediately when switching Embedded -> Composited with the cursor already inside.
+        var wasActive = _isActive;
+        var wasRegistered = _registeredInMonitor;
+        EnsureRegisteredInMonitor();
+        _isActive = true;
+
         if (!host.AttachToUnderlayContainer(
                 _containerViewHandle,
                 _avnViewHandle,
@@ -313,6 +371,9 @@ internal sealed class MacOSUnderlayHost : IDisposable
                 geom.ChildHeight,
                 hidden: false))
         {
+            _isActive = wasActive;
+            if (!wasRegistered)
+                UnregisterFromMonitor();
             return false;
         }
 
@@ -321,10 +382,7 @@ internal sealed class MacOSUnderlayHost : IDisposable
         _lastAppliedContainerRect = rectInContent;
         _lastAppliedChildRect = childRect;
         _lastAppliedWebViewHandle = host.ViewHandle;
-        visualStateChanged = geometryChanged || !_isActive;
-
-        EnsureRegisteredInMonitor();
-        _isActive = true;
+        visualStateChanged = geometryChanged || !wasActive;
         return true;
     }
 
@@ -446,7 +504,35 @@ internal sealed class MacOSUnderlayHost : IDisposable
         ClearActiveMouseTarget();
     }
 
-    private bool HasActiveCapture => _activeMouseButton != 0 && _activeMouseTarget != IntPtr.Zero;
+    internal void SetInputEnabled(bool enabled)
+    {
+        if (_inputEnabled == enabled)
+            return;
+
+        _inputEnabled = enabled;
+        if (!enabled)
+        {
+            ResetHoverAndCapture();
+            if (_windowHandle != IntPtr.Zero && _avnViewHandle != IntPtr.Zero && Native.IsMainThread())
+                Native.SendVoidIntPtr(_windowHandle, Native.SelInvalidateCursorRectsForView, _avnViewHandle);
+        }
+    }
+
+    internal bool ShouldPassThroughHitTest(Point avaloniaPoint)
+    {
+        if (!_inputEnabled || Volatile.Read(ref _disposeState) != 0 || !_isActive || _containerViewHandle == IntPtr.Zero)
+            return false;
+
+        if (!ContainsTopLevelPoint(avaloniaPoint) || !_isPointTargetingWebView(avaloniaPoint))
+            return false;
+
+        var webView = _getWebViewHandle();
+        return webView != IntPtr.Zero && Native.SendIntPtr(webView, Native.SelSuperview) == _containerViewHandle;
+    }
+
+    internal void NotifyNativeActivity() => _onNativeActivity?.Invoke();
+
+    private bool HasActiveCapture => _inputEnabled && _activeMouseButton != 0 && _activeMouseTarget != IntPtr.Zero;
 
     private bool ContainsTopLevelPoint(Point avaloniaPoint) =>
         _isActive && Volatile.Read(ref _disposeState) == 0 && _lastContainerBoundsInTopLevel.Contains(avaloniaPoint);
@@ -544,7 +630,7 @@ internal sealed class MacOSUnderlayHost : IDisposable
     private bool TryDispatchEvent(ulong eventType, IntPtr nsEvent, CGPoint locInWindow, out bool passThroughToAvalonia)
     {
         passThroughToAvalonia = false;
-        if (Volatile.Read(ref _disposeState) != 0 || !_isActive || _containerViewHandle == IntPtr.Zero)
+        if (!_inputEnabled || Volatile.Read(ref _disposeState) != 0 || !_isActive || _containerViewHandle == IntPtr.Zero)
             return false;
 
         var webView = _getWebViewHandle();
@@ -634,23 +720,8 @@ internal sealed class MacOSUnderlayHost : IDisposable
         _ = Native.SendBoolIntPtr(_windowHandle, Native.SelMakeFirstResponder, webView);
     }
 
-    private void RestoreAvnViewFirstResponderIfOwned()
-    {
-        var webView = _getWebViewHandle();
-        if (webView == IntPtr.Zero)
-            return;
-
-        var firstResponder = Native.SendIntPtr(_windowHandle, Native.SelFirstResponder);
-        if (firstResponder == IntPtr.Zero || firstResponder == _avnViewHandle)
-            return;
-
-        if (firstResponder == webView ||
-            (Native.SendBoolIntPtr(firstResponder, Native.SelIsKindOfClass, Native.NSViewClass) &&
-             Native.SendBoolIntPtr(firstResponder, Native.SelIsDescendantOf, webView)))
-        {
-            _ = Native.SendBoolIntPtr(_windowHandle, Native.SelMakeFirstResponder, _avnViewHandle);
-        }
-    }
+    private void RestoreAvnViewFirstResponderIfOwned() =>
+        MacOSNativeWebViewHost.RestoreAvaloniaFocus(_getWebViewHandle(), _windowHandle, _avnViewHandle);
 
     private static void DispatchRetainedEvent(IntPtr target, IntPtr selector, IntPtr nsEvent)
     {
@@ -717,23 +788,33 @@ internal sealed class MacOSUnderlayHost : IDisposable
         private static readonly Dictionary<IntPtr, WindowEventRouter> Routers = [];
 
         private readonly IntPtr _windowHandle;
+        private readonly IntPtr _avnViewHandle;
         private readonly List<MacOSUnderlayHost> _hosts = [];
         private IntPtr _eventMonitorToken;
         private EventMonitorContext? _monitorContext;
+        private MacOSUnderlayHost? _nativeScrollTarget;
+        private bool _hitTestHookInstalled;
         private int _dispatchDepth;
 
-        private WindowEventRouter(IntPtr windowHandle) => _windowHandle = windowHandle;
+        private WindowEventRouter(IntPtr windowHandle, IntPtr avnViewHandle)
+        {
+            _windowHandle = windowHandle;
+            _avnViewHandle = avnViewHandle;
+        }
 
         public static void Register(IntPtr windowHandle, MacOSUnderlayHost host)
         {
             if (!Routers.TryGetValue(windowHandle, out var router))
             {
-                router = new WindowEventRouter(windowHandle);
+                router = new WindowEventRouter(windowHandle, host._avnViewHandle);
                 Routers[windowHandle] = router;
             }
 
             if (!router._hosts.Contains(host))
                 router._hosts.Add(host);
+
+            if (!router._hitTestHookInstalled && router._avnViewHandle != IntPtr.Zero)
+                router._hitTestHookInstalled = AvnViewHitTestBridge.Register(router._avnViewHandle, router);
 
             router.EnsureMonitorInstalled();
         }
@@ -744,11 +825,55 @@ internal sealed class MacOSUnderlayHost : IDisposable
                 return;
 
             router._hosts.Remove(host);
+            if (ReferenceEquals(router._nativeScrollTarget, host))
+                router._nativeScrollTarget = null;
             if (router._hosts.Count == 0)
             {
+                if (router._hitTestHookInstalled && router._avnViewHandle != IntPtr.Zero)
+                {
+                    AvnViewHitTestBridge.Unregister(router._avnViewHandle, router);
+                    router._hitTestHookInstalled = false;
+                }
                 router.RemoveMonitor();
                 Routers.Remove(windowHandle);
             }
+        }
+
+        public bool ShouldPassThroughAvnHitTest(IntPtr avnView, CGPoint pointInSuperview)
+        {
+            if (_hosts.Count == 0 || avnView != _avnViewHandle)
+                return false;
+
+            if (!Native.SendBool(_windowHandle, Native.SelIsVisible) ||
+                Native.SendIntPtr(_windowHandle, Native.SelAttachedSheet) != IntPtr.Zero)
+            {
+                return false;
+            }
+
+            var nsApp = Native.SendIntPtr(Native.NSApplicationClass, Native.SelSharedApplication);
+            if (nsApp != IntPtr.Zero)
+            {
+                var modalWindow = Native.SendIntPtr(nsApp, Native.SelModalWindow);
+                if (modalWindow != IntPtr.Zero && modalWindow != _windowHandle)
+                    return false;
+            }
+
+            var superview = Native.SendIntPtr(avnView, Native.SelSuperview);
+            var ptInAvn = superview != IntPtr.Zero
+                ? Native.SendCGPointCGPointIntPtr(avnView, Native.SelConvertPointFromView, pointInSuperview, superview)
+                : pointInSuperview;
+
+            for (var i = 0; i < _hosts.Count; i++)
+            {
+                var host = _hosts[i];
+                var avaloniaPoint = new Point(
+                    ptInAvn.X,
+                    host._avnViewIsFlipped ? ptInAvn.Y : host._getClientHeight() - ptInAvn.Y);
+                if (host.ShouldPassThroughHitTest(avaloniaPoint))
+                    return true;
+            }
+
+            return false;
         }
 
         public static bool HasOverlappingActiveSibling(IntPtr windowHandle, MacOSUnderlayHost self, Rect candidateBounds)
@@ -854,6 +979,59 @@ internal sealed class MacOSUnderlayHost : IDisposable
             _dispatchDepth++;
             try
             {
+                // When AvnView.hitTest: passes through natively to WKWebView, AppKit handles mouse,
+                // hover, cursor updates (WKMouseTrackingObserver), scroll, gestures, and drag-and-drop
+                // directly. Only track blocked scroll momentum, wake snapshot pacing, and restore
+                // AvnView firstResponder when clicking Avalonia UI.
+                if (_hitTestHookInstalled)
+                {
+                    var nativeLoc = Native.SendCGPoint(nsEvent, Native.SelLocationInWindow);
+                    if (eventType == EventTypeScrollWheel)
+                    {
+                        if (TryHandleBlockedScroll(nsEvent, nativeLoc))
+                            return IntPtr.Zero;
+
+                        var targetHost = FindPassThroughHost(nativeLoc);
+                        if (targetHost is not null)
+                        {
+                            var phase = Native.SendNUInt(nsEvent, Native.SelPhase);
+                            var momentum = Native.SendNUInt(nsEvent, Native.SelMomentumPhase);
+                            _nativeScrollTarget = IsScrollGestureTerminal(phase, momentum) ? null : targetHost;
+                            targetHost.NotifyNativeActivity();
+                        }
+                        else
+                        {
+                            _nativeScrollTarget = null;
+                        }
+
+                        return nsEvent;
+                    }
+
+                    if (eventType is EventTypeLeftMouseDown or EventTypeRightMouseDown or EventTypeOtherMouseDown)
+                    {
+                        var targetHost = FindPassThroughHost(nativeLoc);
+                        if (targetHost is not null)
+                        {
+                            targetHost.NotifyNativeActivity();
+                        }
+                        else
+                        {
+                            for (var i = 0; i < _hosts.Count; i++)
+                                _hosts[i].RestoreAvnViewFirstResponderIfOwned();
+                        }
+
+                        return nsEvent;
+                    }
+
+                    if (eventType == EventTypeMouseMoved)
+                    {
+                        FindPassThroughHost(nativeLoc)?.NotifyNativeActivity();
+                    }
+
+                    return nsEvent;
+                }
+
+                // Fallback when AvnView hitTest passthrough is unavailable: route events manually.
                 // First give any host holding an active drag capture the chance to handle Dragged/Up.
                 for (var i = 0; i < _hosts.Count; i++)
                 {
@@ -863,6 +1041,9 @@ internal sealed class MacOSUnderlayHost : IDisposable
                 }
 
                 var locInWindow = Native.SendCGPoint(nsEvent, Native.SelLocationInWindow);
+                if (eventType == EventTypeScrollWheel && TryHandleBlockedScroll(nsEvent, locInWindow))
+                    return IntPtr.Zero;
+
                 MacOSUnderlayHost? handledBy = null;
                 var passThrough = false;
 
@@ -878,6 +1059,13 @@ internal sealed class MacOSUnderlayHost : IDisposable
 
                 if (handledBy is not null)
                 {
+                    if (eventType == EventTypeScrollWheel)
+                    {
+                        var phase = Native.SendNUInt(nsEvent, Native.SelPhase);
+                        var momentum = Native.SendNUInt(nsEvent, Native.SelMomentumPhase);
+                        _nativeScrollTarget = IsScrollGestureTerminal(phase, momentum) ? null : handledBy;
+                    }
+
                     // Clear stale hover/capture on sibling hosts in the same window.
                     for (var i = 0; i < _hosts.Count; i++)
                     {
@@ -888,6 +1076,9 @@ internal sealed class MacOSUnderlayHost : IDisposable
 
                     return passThrough ? nsEvent : IntPtr.Zero;
                 }
+
+                if (eventType == EventTypeScrollWheel)
+                    _nativeScrollTarget = null;
 
                 // Event targets Avalonia UI (overlay, toolbar, tab, etc.): clear WebView hover state
                 // and restore AvnView firstResponder on clicks if any WebView currently owns focus.
@@ -911,6 +1102,225 @@ internal sealed class MacOSUnderlayHost : IDisposable
             finally
             {
                 _dispatchDepth--;
+            }
+        }
+
+        private MacOSUnderlayHost? FindPassThroughHost(CGPoint locInWindow)
+        {
+            for (var i = 0; i < _hosts.Count; i++)
+            {
+                var host = _hosts[i];
+                if (host.ShouldPassThroughHitTest(host.ConvertWindowPointToAvalonia(locInWindow)))
+                    return host;
+            }
+
+            return null;
+        }
+
+        private bool TryHandleBlockedScroll(IntPtr nsEvent, CGPoint locInWindow)
+        {
+            var phase = Native.SendNUInt(nsEvent, Native.SelPhase);
+            var momentum = Native.SendNUInt(nsEvent, Native.SelMomentumPhase);
+            if (IsScrollGestureStart(phase, momentum))
+                _nativeScrollTarget = null;
+
+            // AppKit binds the whole trackpad gesture to its original target. Drop events for a
+            // WebView gesture interrupted by an overlay, including its momentum continuation.
+            if (_nativeScrollTarget is { _inputEnabled: false })
+            {
+                if (IsScrollGestureTerminal(phase, momentum))
+                    _nativeScrollTarget = null;
+                return true;
+            }
+
+            for (var i = 0; i < _hosts.Count; i++)
+            {
+                var host = _hosts[i];
+                if (!host._inputEnabled &&
+                    host._avnViewHandle != IntPtr.Zero &&
+                    host.ContainsTopLevelPoint(host.ConvertWindowPointToAvalonia(locInWindow)))
+                {
+                    // If another native NSView / NativeControlHost sits above AvnView at this point,
+                    // let AppKit deliver the wheel event to it rather than hijacking it to AvnView.
+                    if (IsOtherNativeViewHitAboveAvnView(host, locInWindow))
+                        return false;
+
+                    // A fresh wheel event still belongs to the prompt. Dispatch it to Avalonia
+                    // directly so AppKit cannot hit-test into the visible native underlay.
+                    DispatchRetainedEvent(host._avnViewHandle, Native.SelScrollWheel, nsEvent);
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static bool IsOtherNativeViewHitAboveAvnView(MacOSUnderlayHost host, CGPoint locInWindow)
+        {
+            if (host._contentViewHandle == IntPtr.Zero)
+                return false;
+
+            var superview = Native.SendIntPtr(host._contentViewHandle, Native.SelSuperview);
+            var hitPoint = superview != IntPtr.Zero
+                ? Native.SendCGPointCGPointIntPtr(superview, Native.SelConvertPointFromView, locInWindow, IntPtr.Zero)
+                : locInWindow;
+            var hitView = Native.SendIntPtrCGPoint(host._contentViewHandle, Native.SelHitTest, hitPoint);
+            if (hitView == IntPtr.Zero ||
+                hitView == host._avnViewHandle ||
+                hitView == host._contentViewHandle ||
+                IsDescendantOrSelf(hitView, host._containerViewHandle))
+            {
+                return false;
+            }
+
+            return true;
+        }
+
+        private static bool IsDescendantOrSelf(IntPtr view, IntPtr ancestor)
+        {
+            if (view == IntPtr.Zero || ancestor == IntPtr.Zero)
+                return false;
+
+            for (var current = view; current != IntPtr.Zero; current = Native.SendIntPtr(current, Native.SelSuperview))
+            {
+                if (current == ancestor)
+                    return true;
+            }
+
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Hooks <c>-[AvnView hitTest:]</c> per class so AppKit hit-tests natively through Avalonia's
+    /// transparent <c>AvnView</c> into <c>WKWebView</c> below it whenever Avalonia's visual tree
+    /// resolves the point to an enabled underlay <see cref="NativeWebView"/> rather than an overlay.
+    /// This enables native <c>WKMouseTrackingObserver</c> hover, CSS <c>:hover</c>, link previews,
+    /// and native <c>NSCursor</c> updates (pointing hand, I-beam, custom CSS cursors).
+    /// </summary>
+    private static unsafe class AvnViewHitTestBridge
+    {
+        private readonly record struct HookedClass(IntPtr SuperClass, IntPtr OriginalImp, bool UsesSuper);
+
+        private static readonly object Lock = new();
+        private static readonly Dictionary<IntPtr, HookedClass> HookedClasses = [];
+        private static readonly ConcurrentDictionary<IntPtr, WindowEventRouter> RoutersByAvnView = new();
+        private static readonly IntPtr CallbackImp = (IntPtr)(delegate* unmanaged[Cdecl]<IntPtr, IntPtr, CGPoint, IntPtr>)&HitTestCallback;
+
+        [ThreadStatic]
+        private static int t_hitTestDepth;
+
+        public static bool Register(IntPtr avnViewHandle, WindowEventRouter router)
+        {
+            if (avnViewHandle == IntPtr.Zero || !Native.IsMainThread())
+                return false;
+
+            var cls = Native.object_getClass(avnViewHandle);
+            if (cls == IntPtr.Zero)
+                return false;
+
+            lock (Lock)
+            {
+                if (!HookedClasses.ContainsKey(cls))
+                {
+                    var superClass = Native.class_getSuperclass(cls);
+                    if (superClass == IntPtr.Zero)
+                        return false;
+
+                    // Use class_addMethod first so we NEVER overwrite NSView's hitTest: if AvnView
+                    // inherits it from NSView.
+                    if (Native.class_addMethod(cls, Native.SelHitTest, CallbackImp, "@@:{CGPoint=dd}") != 0)
+                    {
+                        HookedClasses[cls] = new HookedClass(superClass, IntPtr.Zero, UsesSuper: true);
+                    }
+                    else
+                    {
+                        var method = Native.class_getInstanceMethod(cls, Native.SelHitTest);
+                        if (method == IntPtr.Zero)
+                            return false;
+
+                        var originalImp = Native.method_setImplementation(method, CallbackImp);
+                        if (originalImp == IntPtr.Zero || originalImp == CallbackImp)
+                            return false;
+
+                        HookedClasses[cls] = new HookedClass(superClass, originalImp, UsesSuper: false);
+                    }
+                }
+            }
+
+            RoutersByAvnView[avnViewHandle] = router;
+            return true;
+        }
+
+        public static void Unregister(IntPtr avnViewHandle, WindowEventRouter router)
+        {
+            if (avnViewHandle != IntPtr.Zero)
+                RoutersByAvnView.TryRemove(new KeyValuePair<IntPtr, WindowEventRouter>(avnViewHandle, router));
+        }
+
+        [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+        private static IntPtr HitTestCallback(IntPtr self, IntPtr selector, CGPoint pointInSuperview)
+        {
+            HookedClass hook = default;
+            var found = false;
+            lock (Lock)
+            {
+                for (var cls = Native.object_getClass(self); cls != IntPtr.Zero; cls = Native.class_getSuperclass(cls))
+                {
+                    if (HookedClasses.TryGetValue(cls, out hook))
+                    {
+                        found = true;
+                        break;
+                    }
+                }
+            }
+
+            IntPtr originalResult;
+            if (!found)
+            {
+                var superClass = Native.class_getSuperclass(Native.object_getClass(self));
+                if (superClass == IntPtr.Zero)
+                    return IntPtr.Zero;
+
+                var super = new Native.ObjCSuper(self, superClass);
+                originalResult = Native.objc_msgSendSuper_IntPtr_CGPoint(ref super, selector, pointInSuperview);
+                return originalResult;
+            }
+
+            if (hook.UsesSuper)
+            {
+                var super = new Native.ObjCSuper(self, hook.SuperClass);
+                originalResult = Native.objc_msgSendSuper_IntPtr_CGPoint(ref super, selector, pointInSuperview);
+            }
+            else
+            {
+                originalResult = ((delegate* unmanaged[Cdecl]<IntPtr, IntPtr, CGPoint, IntPtr>)hook.OriginalImp)(
+                    self,
+                    selector,
+                    pointInSuperview);
+            }
+
+            // Never suppress hit-testing on native child views sitting above AvnView, or when outside AvnView.
+            if (originalResult != self || t_hitTestDepth > 0 || !Native.IsMainThread())
+                return originalResult;
+
+            if (!RoutersByAvnView.TryGetValue(self, out var router))
+                return originalResult;
+
+            t_hitTestDepth++;
+            try
+            {
+                return router.ShouldPassThroughAvnHitTest(self, pointInSuperview)
+                    ? IntPtr.Zero
+                    : originalResult;
+            }
+            catch
+            {
+                return originalResult;
+            }
+            finally
+            {
+                t_hitTestDepth--;
             }
         }
     }
@@ -1139,6 +1549,7 @@ internal sealed class MacOSUnderlayHost : IDisposable
         public static readonly IntPtr SelSetFrame = sel_registerName("setFrame:");
         public static readonly IntPtr SelIsFlipped = sel_registerName("isFlipped");
         public static readonly IntPtr SelIsVisible = sel_registerName("isVisible");
+        public static readonly IntPtr SelOcclusionState = sel_registerName("occlusionState");
         public static readonly IntPtr SelIsKeyWindow = sel_registerName("isKeyWindow");
         public static readonly IntPtr SelMakeKeyAndOrderFront = sel_registerName("makeKeyAndOrderFront:");
         public static readonly IntPtr SelAttachedSheet = sel_registerName("attachedSheet");
@@ -1153,10 +1564,8 @@ internal sealed class MacOSUnderlayHost : IDisposable
         public static readonly IntPtr SelType = sel_registerName("type");
         public static readonly IntPtr SelLocationInWindow = sel_registerName("locationInWindow");
         public static readonly IntPtr SelHitTest = sel_registerName("hitTest:");
-        public static readonly IntPtr SelFirstResponder = sel_registerName("firstResponder");
+        public static readonly IntPtr SelInvalidateCursorRectsForView = sel_registerName("invalidateCursorRectsForView:");
         public static readonly IntPtr SelMakeFirstResponder = sel_registerName("makeFirstResponder:");
-        public static readonly IntPtr SelIsKindOfClass = sel_registerName("isKindOfClass:");
-        public static readonly IntPtr SelIsDescendantOf = sel_registerName("isDescendantOf:");
         public static readonly IntPtr SelMouseDown = sel_registerName("mouseDown:");
         public static readonly IntPtr SelMouseUp = sel_registerName("mouseUp:");
         public static readonly IntPtr SelMouseDragged = sel_registerName("mouseDragged:");
@@ -1169,6 +1578,8 @@ internal sealed class MacOSUnderlayHost : IDisposable
         public static readonly IntPtr SelMouseMoved = sel_registerName("mouseMoved:");
         public static readonly IntPtr SelPressedMouseButtons = sel_registerName("pressedMouseButtons");
         public static readonly IntPtr SelScrollWheel = sel_registerName("scrollWheel:");
+        public static readonly IntPtr SelPhase = sel_registerName("phase");
+        public static readonly IntPtr SelMomentumPhase = sel_registerName("momentumPhase");
         public static readonly IntPtr SelMagnifyWithEvent = sel_registerName("magnifyWithEvent:");
         public static readonly IntPtr SelSmartMagnifyWithEvent = sel_registerName("smartMagnifyWithEvent:");
         public static readonly IntPtr SelBeginGestureWithEvent = sel_registerName("beginGestureWithEvent:");
@@ -1185,8 +1596,33 @@ internal sealed class MacOSUnderlayHost : IDisposable
         [DllImport("/usr/lib/libobjc.A.dylib")]
         public static extern IntPtr sel_registerName(string name);
 
+        [StructLayout(LayoutKind.Sequential)]
+        public struct ObjCSuper(IntPtr receiver, IntPtr superClass)
+        {
+            public IntPtr Receiver = receiver;
+            public IntPtr SuperClass = superClass;
+        }
+
         [DllImport("/usr/lib/libobjc.A.dylib")]
         public static extern IntPtr object_getClassName(IntPtr obj);
+
+        [DllImport("/usr/lib/libobjc.A.dylib")]
+        public static extern IntPtr object_getClass(IntPtr obj);
+
+        [DllImport("/usr/lib/libobjc.A.dylib")]
+        public static extern IntPtr class_getSuperclass(IntPtr cls);
+
+        [DllImport("/usr/lib/libobjc.A.dylib")]
+        public static extern IntPtr class_getInstanceMethod(IntPtr cls, IntPtr selector);
+
+        [DllImport("/usr/lib/libobjc.A.dylib")]
+        public static extern byte class_addMethod(IntPtr cls, IntPtr selector, IntPtr imp, string types);
+
+        [DllImport("/usr/lib/libobjc.A.dylib")]
+        public static extern IntPtr method_setImplementation(IntPtr method, IntPtr imp);
+
+        [DllImport("/usr/lib/libobjc.A.dylib", EntryPoint = "objc_msgSendSuper")]
+        public static extern IntPtr objc_msgSendSuper_IntPtr_CGPoint(ref ObjCSuper super, IntPtr selector, CGPoint point);
 
         [DllImport("/usr/lib/libobjc.A.dylib", EntryPoint = "objc_msgSend")]
         public static extern IntPtr SendIntPtr(IntPtr r, IntPtr s);

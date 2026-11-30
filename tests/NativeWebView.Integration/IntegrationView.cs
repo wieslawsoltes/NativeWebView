@@ -306,6 +306,9 @@ internal sealed class IntegrationView : UserControl
 
             if (platform == NativeWebViewPlatform.MacOS)
             {
+                await MacOSCompositedInputProbe.RunAsync(_webView, cancellationToken).ConfigureAwait(true);
+                scenario.Evidence.Add("macos-composited-input:focus-returned:hit-test-passthrough:resized:frame-captured:input-restored");
+
                 var frame = await WaitForRenderFrameAsync(cancellationToken).ConfigureAwait(true);
                 if (frame is not null && !frame.IsSynthetic)
                 {

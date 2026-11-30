@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Data;
 using Avalonia.Input;
 using Avalonia.Interactivity;
 using Avalonia.Layout;
@@ -143,6 +144,9 @@ internal sealed class MacOSCompositedPresenter : INativeWebViewCompositedPresent
     private static readonly object RequestVsyncMessage = new();
     private static readonly object ClearFramesMessage = new();
     private static readonly TimeSpan VsyncFallbackTimeout = TimeSpan.FromMilliseconds(50);
+    private static readonly TimeSpan CommitSyncTimeout = TimeSpan.FromMilliseconds(250);
+    private static readonly TimeSpan EffectHandoffTimeout = TimeSpan.FromSeconds(2);
+    private const double MinBlurRadiusForReducedSnapshot = 2d;
     private const int MaxProbeTimeouts = 3;
 
     private readonly NativeWebView _owner;
@@ -182,6 +186,10 @@ internal sealed class MacOSCompositedPresenter : INativeWebViewCompositedPresent
     private bool _gpuActive;
     private bool _underlayActive;
     private bool _underlayUnavailable;
+    private EffectHandoff? _effectHandoff;
+    private bool _releasingEffects;
+    private bool _snapshotPresentationActive;
+    private bool _waitingForVisibleUnderlayWindow;
     private bool _fallbackNotified;
     private bool _updatePending;
     private bool _updateRunning;
@@ -200,7 +208,7 @@ internal sealed class MacOSCompositedPresenter : INativeWebViewCompositedPresent
         _topLevel.PropertyChanged += OnTopLevelPropertyChanged;
         for (Visual? visual = owner; visual is not null; visual = visual.GetVisualParent())
         {
-            visual.PropertyChanged += OnVisibilityChanged;
+            visual.PropertyChanged += OnAncestorPropertyChanged;
             _visibilityAncestors.Add(visual);
             UpdateTransformSubscription(visual);
         }
@@ -252,9 +260,11 @@ internal sealed class MacOSCompositedPresenter : INativeWebViewCompositedPresent
         }
     }
 
+    internal void UpdateInputEnabled() => _underlayHost?.SetInputEnabled(_owner.IsEffectivelyEnabled);
+
     public void NotifyActivity()
     {
-        if (_underlayActive)
+        if (_underlayActive && !_snapshotPresentationActive)
             return;
 
         _pacer.NotifyActivity();
@@ -337,37 +347,87 @@ internal sealed class MacOSCompositedPresenter : INativeWebViewCompositedPresent
             _owner.InvalidateVisual();
         }
 
-        if (ShouldUseHardwareUnderlay())
+        if (ShouldUseHardwareUnderlay() && EnsureUnderlayHostCreated() && _underlayHost is { } underlay)
         {
-            if (EnsureUnderlayHostCreated())
+            var canActivateWithoutOverlap = !CanCapture() ||
+                _owner.TranslatePoint(new Point(0d, 0d), _topLevel) is not { } origin ||
+                !underlay.WouldOverlapActiveSibling(origin, _owner.Bounds.Size, _effectiveViewport);
+
+            if (canActivateWithoutOverlap)
             {
-                await StopCaptureLoopAsync();
-                if (_disposed)
-                    return;
-
-                // Re-check mode after awaiting StopCaptureLoopAsync() in case RenderMode, passthrough,
-                // CompositedFrameRateLimit, or RenderTransform changed while stopping the loop.
-                if (_owner.RenderMode != NativeWebViewRenderMode.Composited ||
-                    _owner.IsMacOsCompositedPassthroughActive ||
-                    IsDisabledByEnvironment())
+                var restoringFromSnapshots = _snapshotPresentationActive;
+                // WebKit can leave the live layer blank when it is reparented into an occluded window.
+                _waitingForVisibleUnderlayWindow = restoringFromSnapshots && underlay.IsWindowOccluded;
+                if (!_waitingForVisibleUnderlayWindow)
                 {
-                    await DeactivateGpuPresentationAsync();
-                    return;
-                }
+                    // Keep the last snapshot visible until the render thread has applied any effect removal.
+                    if (restoringFromSnapshots && _visual is { } visual)
+                    {
+                        try
+                        {
+                            using var commitTimeout = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
+                            commitTimeout.CancelAfter(CommitSyncTimeout);
+                            await visual.Compositor.RequestCommitAsync().WaitAsync(commitTimeout.Token);
+                        }
+                        catch when (!_disposed)
+                        {
+                            // Best-effort commit barrier; proceed rather than stalling updates or poisoning GPU mode.
+                        }
+                    }
+                    if (_disposed)
+                        return;
+                    if (!ShouldUseHardwareUnderlay())
+                    {
+                        _updatePending = true;
+                        return;
+                    }
 
-                if (ShouldUseHardwareUnderlay() && SyncUnderlayLayoutImmediate())
-                {
-                    _pacer.ResetFrameState();
-                    ReleaseLastPresentedReference();
-                    _handler?.DiscardPendingSnapshot();
-                    _visual?.SendHandlerMessage(ClearFramesMessage);
-                    return;
+                    await StopCaptureLoopAsync();
+                    if (_disposed)
+                        return;
+
+                    // Re-check the mode and underlay requirements after stopping the capture loop.
+                    if (_owner.RenderMode != NativeWebViewRenderMode.Composited ||
+                        _owner.IsMacOsCompositedPassthroughActive ||
+                        IsDisabledByEnvironment())
+                    {
+                        await DeactivateGpuPresentationAsync();
+                        return;
+                    }
+
+                    _waitingForVisibleUnderlayWindow = restoringFromSnapshots && underlay.IsWindowOccluded;
+                    if (!_waitingForVisibleUnderlayWindow && ShouldUseHardwareUnderlay() &&
+                        TrySyncUnderlayLayout(presentSnapshots: false, suppressInvalidate: restoringFromSnapshots))
+                    {
+                        _snapshotPresentationActive = false;
+                        _pacer.ResetFrameState();
+                        ReleaseLastPresentedReference();
+                        _handler?.DiscardPendingSnapshot();
+                        // ClearFramesMessage invalidates on the render thread when exiting snapshots.
+                        _visual?.SendHandlerMessage(ClearFramesMessage);
+                        return;
+                    }
                 }
             }
+            else
+            {
+                _waitingForVisibleUnderlayWindow = false;
+            }
+        }
+        else
+        {
+            _waitingForVisibleUnderlayWindow = false;
         }
 
-        DeactivateUnderlay();
-        _handler?.SetUnderlayHoleActive(false);
+        // Keep WKWebView visible below Avalonia while an effect composites its snapshots.
+        // Reparenting into the hidden native attachment pauses WebKit animation and throttles capture.
+        if (!_underlayActive || !CanCapture() || !CanPositionUnderlay() ||
+            (!HasAncestorEffect() && !_waitingForVisibleUnderlayWindow) ||
+            !TrySyncUnderlayLayout(presentSnapshots: true))
+        {
+            DeactivateUnderlay();
+            _handler?.SetUnderlayHoleActive(false);
+        }
 
         if (!CanCapture())
         {
@@ -378,12 +438,14 @@ internal sealed class MacOSCompositedPresenter : INativeWebViewCompositedPresent
         EnsureCaptureLoopRunning();
     }
 
-    private bool ShouldUseHardwareUnderlay() =>
+    private bool ShouldUseHardwareUnderlay() => CanPositionUnderlay() && !HasAncestorEffect();
+
+    private bool CanPositionUnderlay() =>
         !_disposed &&
         !_underlayUnavailable &&
         !IsUnderlayDisabledByEnvironment() &&
         _owner.CompositedFrameRateLimit is null &&
-        !HasNonTranslationLinearTransform();
+        !HasNonTranslationTransform();
 
     internal static bool IsNonTranslationLinearTransform(Matrix matrix) =>
         Math.Abs(matrix.M12) > 1e-4 ||
@@ -391,17 +453,28 @@ internal sealed class MacOSCompositedPresenter : INativeWebViewCompositedPresent
         Math.Abs(matrix.M11 - 1d) > 1e-4 ||
         Math.Abs(matrix.M22 - 1d) > 1e-4;
 
-    private bool HasNonTranslationLinearTransform()
+    private bool HasNonTranslationTransform()
     {
-        for (var i = 0; i < _visibilityAncestors.Count; i++)
+        foreach (var visual in _visibilityAncestors)
         {
-            if (_visibilityAncestors[i].RenderTransform is { } transform &&
-                IsNonTranslationLinearTransform(transform.Value))
+            if (visual.RenderTransform is { } transform && IsNonTranslationLinearTransform(transform.Value))
             {
                 return true;
             }
         }
 
+        return false;
+    }
+
+    private bool HasAncestorEffect()
+    {
+        if (_effectHandoff is not null)
+            return true;
+
+        // An effect's intermediate surface cannot see WKWebView below the window content.
+        foreach (var visual in _visibilityAncestors)
+            if (visual.Effect is not null)
+                return true;
         return false;
     }
 
@@ -422,7 +495,8 @@ internal sealed class MacOSCompositedPresenter : INativeWebViewCompositedPresent
             () => _owner.IsActiveInstancePresenter && _owner.MacOSHost is { IsDisposed: false } host
                 ? host.ViewHandle
                 : IntPtr.Zero,
-            () => _topLevel.ClientSize.Height);
+            () => _topLevel.ClientSize.Height,
+            NotifyActivity);
 
         if (_underlayHost is null)
         {
@@ -430,18 +504,22 @@ internal sealed class MacOSCompositedPresenter : INativeWebViewCompositedPresent
             return false;
         }
 
+        UpdateInputEnabled();
         return true;
     }
 
-    private bool SyncUnderlayLayoutImmediate(bool forceInvalidate = false)
+    private bool SyncUnderlayLayoutImmediate(bool forceInvalidate = false) =>
+        !_snapshotPresentationActive && ShouldUseHardwareUnderlay() &&
+        TrySyncUnderlayLayout(presentSnapshots: false, forceInvalidate: forceInvalidate);
+
+    private bool TrySyncUnderlayLayout(bool presentSnapshots, bool forceInvalidate = false, bool suppressInvalidate = false)
     {
         if (_disposed ||
             _underlayHost is null ||
             !_owner.IsActiveInstancePresenter ||
             _owner.MacOSHost is not { IsDisposed: false } host ||
             _owner.RenderMode != NativeWebViewRenderMode.Composited ||
-            _owner.IsMacOsCompositedPassthroughActive ||
-            !ShouldUseHardwareUnderlay())
+            _owner.IsMacOsCompositedPassthroughActive)
         {
             return false;
         }
@@ -468,14 +546,17 @@ internal sealed class MacOSCompositedPresenter : INativeWebViewCompositedPresent
         if (_visual is not null)
             _visual.Size = new Vector(_owner.Bounds.Width, _owner.Bounds.Height);
 
-        var holeChanged = _handler?.SetUnderlayHoleActive(isVisible) == true;
-        if (forceInvalidate || visualStateChanged || holeChanged || !wasActive)
+        var holeChanged = _handler?.SetUnderlayHoleActive(
+            isVisible && !presentSnapshots,
+            untilSnapshot: isVisible && presentSnapshots && _effectHandoff is not null) == true;
+        if (!suppressInvalidate && (forceInvalidate || visualStateChanged || holeChanged || !wasActive))
             _visual?.SendHandlerMessage(FrameReadyMessage);
         return true;
     }
 
     private void DeactivateUnderlay()
     {
+        ReleaseEffectHandoff();
         if (!_underlayActive && _underlayHost is null)
             return;
 
@@ -679,6 +760,7 @@ internal sealed class MacOSCompositedPresenter : INativeWebViewCompositedPresent
 
     private void EnsureCaptureLoopRunning()
     {
+        _snapshotPresentationActive = true;
         if (_captureLoopCts is not null &&
             !_captureLoopCts.IsCancellationRequested &&
             !_captureLoopTask.IsCompleted)
@@ -734,6 +816,8 @@ internal sealed class MacOSCompositedPresenter : INativeWebViewCompositedPresent
 
     private async Task DeactivateGpuPresentationAsync()
     {
+        _snapshotPresentationActive = false;
+        _waitingForVisibleUnderlayWindow = false;
         DeactivateUnderlay();
         await StopCaptureLoopAsync();
         _pacer.ResetFrameState();
@@ -771,6 +855,20 @@ internal sealed class MacOSCompositedPresenter : INativeWebViewCompositedPresent
 
         while (!cancellationToken.IsCancellationRequested && CanCapture())
         {
+            if (_waitingForVisibleUnderlayWindow)
+            {
+                if (_underlayHost is { IsWindowOccluded: true })
+                {
+                    // Avoid capturing invisible WebKit snapshots while the window is fully occluded.
+                    await DelayWithWakeAsync(TimeSpan.FromMilliseconds(100), cancellationToken).ConfigureAwait(true);
+                    continue;
+                }
+
+                _waitingForVisibleUnderlayWindow = false;
+                Update();
+                break;
+            }
+
             var host = _owner.MacOSHost;
             if (host is null || host.IsDisposed)
                 break;
@@ -791,7 +889,7 @@ internal sealed class MacOSCompositedPresenter : INativeWebViewCompositedPresent
             MacOSRawSnapshot? snapshot = null;
             try
             {
-                snapshot = await host.CaptureRawSnapshotAsync(cancellationToken).ConfigureAwait(true);
+                snapshot = await host.CaptureRawSnapshotAsync(cancellationToken, GetSnapshotWidthInPoints()).ConfigureAwait(true);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -937,6 +1035,39 @@ internal sealed class MacOSCompositedPresenter : INativeWebViewCompositedPresent
         }
     }
 
+    internal static double ComputeBlurredSnapshotWidthInPoints(double controlWidthInPoints, double renderScaling)
+    {
+        if (!double.IsFinite(controlWidthInPoints) || controlWidthInPoints <= 0d ||
+            !double.IsFinite(renderScaling) || renderScaling <= 1d)
+        {
+            return 0d;
+        }
+
+        var reduced = Math.Ceiling(controlWidthInPoints / renderScaling);
+        // Round up to a multiple of 4 points (without exceeding controlWidthInPoints) so pixel row stride
+        // stays 16-byte aligned for Metal zero-copy linear textures.
+        var aligned = Math.Ceiling(reduced / 4d) * 4d;
+        return Math.Max(1d, Math.Min(aligned, Math.Ceiling(controlWidthInPoints)));
+    }
+
+    private double GetSnapshotWidthInPoints()
+    {
+        // Blurred pixels do not need a full Retina readback. Keep the first handoff frame and
+        // effects that preserve detail at native resolution.
+        if (_effectHandoff is not null)
+            return 0d;
+
+        var scale = _topLevel.RenderScaling;
+        if (scale <= 1d)
+            return 0d;
+
+        foreach (var visual in _visibilityAncestors)
+            if (visual.Effect is IBlurEffect { Radius: >= MinBlurRadiusForReducedSnapshot })
+                return ComputeBlurredSnapshotWidthInPoints(_owner.Bounds.Width, scale);
+
+        return 0d;
+    }
+
     private async Task DelayWithWakeAsync(TimeSpan delay, CancellationToken cancellationToken)
     {
         using var wakeCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -1052,6 +1183,61 @@ internal sealed class MacOSCompositedPresenter : INativeWebViewCompositedPresent
     private void NotifyFramePresented()
     {
         _owner.RenderStatisticsTracker.MarkCompositedFrame();
+        if (Volatile.Read(ref _effectHandoff) is { } handoff && handoff.TryMarkSnapshotDrawn())
+            Dispatcher.UIThread.Post(() => CompleteEffectHandoff(handoff), DispatcherPriority.Render);
+    }
+
+    private void DeferEffectUntilSnapshot(Visual visual)
+    {
+        if (_releasingEffects || !_underlayActive || !CanCapture() || !CanPositionUnderlay() ||
+            (_snapshotPresentationActive && _effectHandoff is null))
+            return;
+
+        var handoff = _effectHandoff;
+        if (handoff is null)
+        {
+            handoff = new EffectHandoff();
+            Volatile.Write(ref _effectHandoff, handoff);
+            handoff.Timeout = DispatcherTimer.RunOnce(() => CompleteEffectHandoff(handoff), EffectHandoffTimeout);
+        }
+
+        if (handoff.HeldEffects.TryAdd(visual, null))
+        {
+            // The native hole must remain in the window's drawing surface until a snapshot can
+            // replace it. The animation-priority value preserves the original style or binding.
+            var hold = visual.SetValue(Visual.EffectProperty, null, BindingPriority.Animation);
+            if (ReferenceEquals(_effectHandoff, handoff))
+                handoff.HeldEffects[visual] = hold;
+            else
+                hold?.Dispose();
+        }
+    }
+
+    private void CompleteEffectHandoff(EffectHandoff handoff)
+    {
+        if (!ReferenceEquals(_effectHandoff, handoff))
+            return;
+
+        ReleaseEffectHandoff();
+        Update();
+    }
+
+    private void ReleaseEffectHandoff()
+    {
+        if (Interlocked.Exchange(ref _effectHandoff, null) is not { } handoff)
+            return;
+
+        handoff.Timeout?.Dispose();
+        _releasingEffects = true;
+        try
+        {
+            foreach (var hold in handoff.HeldEffects.Values)
+                hold?.Dispose();
+        }
+        finally
+        {
+            _releasingEffects = false;
+        }
     }
 
     private void OnScalingChanged(object? sender, EventArgs e)
@@ -1096,15 +1282,29 @@ internal sealed class MacOSCompositedPresenter : INativeWebViewCompositedPresent
         if (_disposed)
             return;
 
-        if (_underlayActive && !HasNonTranslationLinearTransform() && SyncUnderlayLayoutImmediate())
+        if (_underlayActive && SyncUnderlayLayoutImmediate())
             return;
 
         NotifyActivity();
         Update();
     }
 
-    private void OnVisibilityChanged(object? sender, AvaloniaPropertyChangedEventArgs e)
+    private void OnAncestorPropertyChanged(object? sender, AvaloniaPropertyChangedEventArgs e)
     {
+        if (e.Property == Visual.EffectProperty)
+        {
+            if (_releasingEffects)
+                return;
+
+            if (e.OldValue is null && e.NewValue is not null && sender is Visual effectOwner)
+                DeferEffectUntilSnapshot(effectOwner);
+
+            NotifyActivity();
+            if ((e.OldValue is null) != (e.NewValue is null))
+                Update();
+            return;
+        }
+
         if (e.Property == Visual.IsVisibleProperty ||
             e.Property == Visual.OpacityProperty ||
             e.Property == Visual.RenderTransformProperty)
@@ -1112,7 +1312,7 @@ internal sealed class MacOSCompositedPresenter : INativeWebViewCompositedPresent
             if (e.Property == Visual.RenderTransformProperty && sender is Visual visual)
             {
                 UpdateTransformSubscription(visual);
-                if (_underlayActive && !HasNonTranslationLinearTransform() && SyncUnderlayLayoutImmediate())
+                if (_underlayActive && SyncUnderlayLayoutImmediate())
                     return;
             }
             else if (_underlayActive)
@@ -1148,6 +1348,7 @@ internal sealed class MacOSCompositedPresenter : INativeWebViewCompositedPresent
             return;
         }
 
+        _owner.QueueMacOSInputRefresh();
         _lastLayoutBounds = currentSize;
         _lastTopLevelOrigin = currentOrigin;
         _lastClientSize = currentClientSize;
@@ -1171,6 +1372,7 @@ internal sealed class MacOSCompositedPresenter : INativeWebViewCompositedPresent
         _disposed = true;
         _gpuActive = false;
         _underlayActive = false;
+        ReleaseEffectHandoff();
         _lifetime.Cancel();
         CancelIdleDelay();
 
@@ -1187,7 +1389,7 @@ internal sealed class MacOSCompositedPresenter : INativeWebViewCompositedPresent
             transform.Changed -= OnRenderTransformChanged;
         _subscribedTransforms.Clear();
         for (var i = 0; i < _visibilityAncestors.Count; i++)
-            _visibilityAncestors[i].PropertyChanged -= OnVisibilityChanged;
+            _visibilityAncestors[i].PropertyChanged -= OnAncestorPropertyChanged;
         _visibilityAncestors.Clear();
 
         _owner.EffectiveViewportChanged -= OnEffectiveViewportChanged;
@@ -1251,6 +1453,14 @@ internal sealed class MacOSCompositedPresenter : INativeWebViewCompositedPresent
         _lifetime.Dispose();
     }
 
+    private sealed class EffectHandoff
+    {
+        private int _snapshotDrawn;
+        public Dictionary<Visual, IDisposable?> HeldEffects { get; } = [];
+        public IDisposable? Timeout { get; set; }
+        public bool TryMarkSnapshotDrawn() => Interlocked.Exchange(ref _snapshotDrawn, 1) == 0;
+    }
+
     private readonly struct ProbeResult(
         MacOSSkiaBackend backend,
         MacOSMetalGpuContext? metalContext,
@@ -1298,16 +1508,18 @@ internal sealed class MacOSCompositedPresenter : INativeWebViewCompositedPresent
         private int _retirementDrainTicks;
         private TaskCompletionSource? _pendingVsyncTcs;
         private bool _underlayHoleActive;
+        private bool _underlayHoleUntilSnapshot;
         private bool _probed;
         private bool _shutDown;
 
-        public bool SetUnderlayHoleActive(bool active)
+        public bool SetUnderlayHoleActive(bool active, bool untilSnapshot = false)
         {
             lock (_handlerLock)
             {
-                if (_underlayHoleActive == active)
+                if (_underlayHoleActive == active && _underlayHoleUntilSnapshot == untilSnapshot)
                     return false;
                 _underlayHoleActive = active;
+                _underlayHoleUntilSnapshot = untilSnapshot;
                 return true;
             }
         }
@@ -1610,12 +1822,10 @@ internal sealed class MacOSCompositedPresenter : INativeWebViewCompositedPresent
                 var pending = _pendingSnapshot;
                 _pendingSnapshot = null;
 
-                if (_underlayHoleActive)
+                if (_underlayHoleActive || (_underlayHoleUntilSnapshot && pending is null && _currentImage is null))
                 {
                     pending?.Dispose();
-                    var dstWidth = (float)EffectiveSize.X;
-                    var dstHeight = (float)EffectiveSize.Y;
-                    if (dstWidth <= 0f || dstHeight <= 0f)
+                    if ((float)EffectiveSize.X <= 0f || (float)EffectiveSize.Y <= 0f)
                         return;
 
                     if (!bridge.TryLease(drawingContext, out var underlayLease))
@@ -1627,30 +1837,7 @@ internal sealed class MacOSCompositedPresenter : INativeWebViewCompositedPresent
                         try
                         {
                             using (underlayLease)
-                            {
-                                var opacity = underlayLease.CurrentOpacity;
-                                if (opacity >= 0.999)
-                                {
-                                    _clearPaint ??= bridge.CreateClearPaint();
-                                    bridge.DrawRect(underlayLease.SkCanvas, dstWidth, dstHeight, _clearPaint);
-                                }
-                                else if (opacity > 0d)
-                                {
-                                    var alpha = (byte)Math.Clamp((int)Math.Round(opacity * 255.0), 1, 255);
-                                    if (_dstOutPaint is null)
-                                    {
-                                        _dstOutPaint = bridge.CreateDstOutPaint(alpha);
-                                        _dstOutPaintAlpha = alpha;
-                                    }
-                                    else if (_dstOutPaintAlpha != alpha)
-                                    {
-                                        bridge.SetPaintAlpha(_dstOutPaint, alpha);
-                                        _dstOutPaintAlpha = alpha;
-                                    }
-
-                                    bridge.DrawRect(underlayLease.SkCanvas, dstWidth, dstHeight, _dstOutPaint);
-                                }
-                            }
+                                DrawUnderlayHole(underlayLease);
                         }
                         catch (Exception ex)
                         {
@@ -1782,6 +1969,10 @@ internal sealed class MacOSCompositedPresenter : INativeWebViewCompositedPresent
                                         paint);
                                 }
                             }
+                            else if (_underlayHoleUntilSnapshot)
+                            {
+                                DrawUnderlayHole(lease);
+                            }
                         }
                     }
                     catch (Exception ex)
@@ -1797,6 +1988,36 @@ internal sealed class MacOSCompositedPresenter : INativeWebViewCompositedPresent
                 owner.NotifyRenderFailure(failureMessage);
             else if (presentedNewFrame)
                 owner.NotifyFramePresented();
+        }
+
+        private void DrawUnderlayHole(MacOSSkiaBridge.SkiaLease lease)
+        {
+            var dstWidth = (float)EffectiveSize.X;
+            var dstHeight = (float)EffectiveSize.Y;
+            var opacity = lease.CurrentOpacity;
+            if (dstWidth <= 0f || dstHeight <= 0f || opacity <= 0d)
+                return;
+
+            if (opacity >= 0.999)
+            {
+                _clearPaint ??= bridge.CreateClearPaint();
+                bridge.DrawRect(lease.SkCanvas, dstWidth, dstHeight, _clearPaint);
+                return;
+            }
+
+            var alpha = (byte)Math.Clamp((int)Math.Round(opacity * 255.0), 1, 255);
+            if (_dstOutPaint is null)
+            {
+                _dstOutPaint = bridge.CreateDstOutPaint(alpha);
+                _dstOutPaintAlpha = alpha;
+            }
+            else if (_dstOutPaintAlpha != alpha)
+            {
+                bridge.SetPaintAlpha(_dstOutPaint, alpha);
+                _dstOutPaintAlpha = alpha;
+            }
+
+            bridge.DrawRect(lease.SkCanvas, dstWidth, dstHeight, _dstOutPaint);
         }
     }
 }
