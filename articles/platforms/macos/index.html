@@ -12,13 +12,13 @@
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:site" content="@wieslawsoltes">
 <meta name="twitter:title" content="macOS | NativeWebView">
-<meta name="twitter:description" content="macOS Backend Package: NativeWebView.Platform.macOS Platform enum: NativeWebViewPlatform.MacOS Native engine: WKWebView Current Repo Implementation Status NativeWebView: implemented. NativeWebDialog: implemented. WebAuthenticationBroker: implemented through the macOS dialog runtime and a WKWebView auth window. Check NativeWebViewPlatformImplementationStatusMatrix.Get(NativeWebViewPlatform.MacOS) when you need to distinguish implemented runtime paths from broader capability contracts. Platform Engine Capability Embedded view Composited rendering through a reusable bitmap Dialog Authentication broker Context menu and zoom Printing and print UI...">
+<meta name="twitter:description" content="macOS Backend Package: NativeWebView.Platform.macOS Platform enum: NativeWebViewPlatform.MacOS Native engine: WKWebView Current Repo Implementation Status NativeWebView: implemented. NativeWebDialog: implemented. WebAuthenticationBroker: implemented through the macOS dialog runtime and a WKWebView auth window. Check NativeWebViewPlatformImplementationStatusMatrix.Get(NativeWebViewPlatform.MacOS) when you need to distinguish implemented runtime paths from broader capability contracts. Platform Engine Capability Embedded view GPU-composited rendering (SharedGpuTexture via hardware WindowServer underlay by default, with Metal zero-copy / OpenGL snapshot fallback and automatic...">
 <meta name="twitter:image" content="https://wieslawsoltes.github.io/NativeWebView/images/logo.svg">
 <meta name="twitter:image:alt" content="macOS | NativeWebView">
 <meta property="og:title" content="macOS | NativeWebView">
 <meta property="og:type" content="article">
 <meta property="og:url" content="https://wieslawsoltes.github.io/NativeWebView">
-<meta property="og:description" content="macOS Backend Package: NativeWebView.Platform.macOS Platform enum: NativeWebViewPlatform.MacOS Native engine: WKWebView Current Repo Implementation Status NativeWebView: implemented. NativeWebDialog: implemented. WebAuthenticationBroker: implemented through the macOS dialog runtime and a WKWebView auth window. Check NativeWebViewPlatformImplementationStatusMatrix.Get(NativeWebViewPlatform.MacOS) when you need to distinguish implemented runtime paths from broader capability contracts. Platform Engine Capability Embedded view Composited rendering through a reusable bitmap Dialog Authentication broker Context menu and zoom Printing and print UI...">
+<meta property="og:description" content="macOS Backend Package: NativeWebView.Platform.macOS Platform enum: NativeWebViewPlatform.MacOS Native engine: WKWebView Current Repo Implementation Status NativeWebView: implemented. NativeWebDialog: implemented. WebAuthenticationBroker: implemented through the macOS dialog runtime and a WKWebView auth window. Check NativeWebViewPlatformImplementationStatusMatrix.Get(NativeWebViewPlatform.MacOS) when you need to distinguish implemented runtime paths from broader capability contracts. Platform Engine Capability Embedded view GPU-composited rendering (SharedGpuTexture via hardware WindowServer underlay by default, with Metal zero-copy / OpenGL snapshot fallback and automatic...">
 <meta property="og:image" content="https://wieslawsoltes.github.io/NativeWebView/images/logo.svg">
 <meta property="og:image:alt" content="macOS | NativeWebView">
   </head>
@@ -176,7 +176,7 @@
 <h2 id="platform-engine-capability">Platform Engine Capability</h2>
 <ul>
 <li>Embedded view</li>
-<li>Composited rendering through a reusable bitmap</li>
+<li>GPU-composited rendering (<code>SharedGpuTexture</code> via hardware WindowServer underlay by default, with Metal zero-copy / OpenGL snapshot fallback and automatic <code>CpuBitmap</code> fallback)</li>
 <li>Dialog</li>
 <li>Authentication broker</li>
 <li>Context menu and zoom</li>
@@ -190,7 +190,13 @@
 <pre><code class="language-csharp">factory.UseNativeWebViewMacOS();
 </code></pre>
 <h2 id="composition-notes">Composition Notes</h2>
-<p>macOS supports composited hosting paths and passthrough decisions for scenarios such as hardware-accelerated video playback. Review <a href="/NativeWebView/articles/rendering/render-modes">Render Modes</a> before forcing capture-based composition across all content types.</p>
+<p>macOS <code>Composited</code> mode uses <strong>hardware WindowServer underlay compositing</strong> by default on Avalonia's Metal and OpenGL backends: <code>WKWebView</code> runs at full native <code>alphaValue = 1.0</code> in a clipped container positioned <code>NSWindowBelow</code> Avalonia's transparent <code>AvnView</code> (<code>CAMetalLayer</code> / <code>CAOpenGLLayer</code>), while Avalonia punches an <code>SKBlendMode.Clear</code> (or <code>DstOut</code> for <code>Opacity &lt; 1.0</code>) region so sibling Avalonia overlays (<code>Border</code>, <code>Flyout</code>, translucent cards, shadows) hardware-blend directly on top of <code>WKWebView</code>. A public <code>NSEvent</code> local monitor routes mouse, wheel, gesture, and focus events natively to <code>WKWebView</code> whenever Avalonia's <code>InputHitTest</code> resolves to the <code>NativeWebView</code> rather than an overlay above it. This delivers full 60/120 Hz ProMotion scrolling, 4K/HDR &amp; DRM <code>&lt;video&gt;</code> playback, and razor-sharp native Retina text with zero snapshot capture overhead.</p>
+<ul>
+<li>For non-translation <code>RenderTransform</code> (rotation/skew/scale), explicit <code>CompositedFrameRateLimit</code>, overlapping underlays, or when <code>NATIVEWEBVIEW_MACOS_DISABLE_UNDERLAY=1</code> is set, macOS automatically switches to async <code>WKWebView</code> GPU snapshot composition (<code>takeSnapshotWithConfiguration:</code> → zero-copy page-aligned <code>MTLBuffer</code>/<code>MTLTexture</code> on Metal or direct <code>GL_TEXTURE_2D</code> upload on OpenGL), with automatic <code>CpuBitmap</code> fallback in Software rendering.</li>
+<li><code>CaptureRenderFrameAsync</code> and <code>SaveRenderFrameAsync</code> use async <code>takeSnapshotWithConfiguration:</code> so programmatic frame capture preserves live hardware-accelerated <code>&lt;video&gt;</code> in all modes.</li>
+<li>Set <code>NATIVEWEBVIEW_MACOS_DISABLE_UNDERLAY=1</code> to force the GPU texture snapshot path, <code>NATIVEWEBVIEW_MACOS_DISABLE_ZERO_COPY=1</code> to force the reusable Metal texture copy path, or <code>NATIVEWEBVIEW_MACOS_DISABLE_GPU_COMPOSITION=1</code> to force <code>CpuBitmap</code> fallback.</li>
+<li><code>SetCompositedPassthroughOverride(true)</code> remains available to move <code>WKWebView</code> back above Avalonia's view directly. Review <a href="/NativeWebView/articles/rendering/render-modes">Render Modes</a> for details.</li>
+</ul>
 <h2 id="proxy-notes">Proxy Notes</h2>
 <ul>
 <li>Per-instance proxy application is implemented for <code>NativeWebView</code> and <code>NativeWebDialog</code> on <code>macOS 14+</code>.</li>
