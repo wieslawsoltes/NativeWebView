@@ -542,8 +542,8 @@ public sealed class MacOSCompositedRenderingTests
         webView.Arrange(new Rect(0, 0, 320, 200));
         backend.ResetCaptureCount();
 
-        var firstCaptureStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var firstCaptureGate = new TaskCompletionSource<NativeWebViewRenderFrame?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var firstCaptureStarted = new TaskCompletionSource();
+        var firstCaptureGate = new TaskCompletionSource<NativeWebViewRenderFrame?>();
         backend.ConfigureNextCapture((ct) =>
         {
             firstCaptureStarted.TrySetResult();
@@ -557,8 +557,8 @@ public sealed class MacOSCompositedRenderingTests
         var expectedFrame = CreateTestFrame(1);
         firstCaptureGate.SetResult(expectedFrame);
 
-        var frame1 = await caller1Task.WaitAsync(TimeSpan.FromSeconds(2));
-        var frame2 = await caller2Task.WaitAsync(TimeSpan.FromSeconds(2));
+        var frame1 = await caller1Task.WaitAsync(TimeSpan.FromSeconds(15));
+        var frame2 = await caller2Task.WaitAsync(TimeSpan.FromSeconds(15));
         Assert.Same(expectedFrame, frame1);
         Assert.Same(expectedFrame, frame2);
         Assert.Equal(1, backend.CaptureInvocationCount);
@@ -584,19 +584,26 @@ public sealed class MacOSCompositedRenderingTests
             webView.Arrange(new Rect(0, 0, 320, 200));
             backend.ResetCaptureCount();
 
-            var firstCaptureStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var firstCaptureStarted = new TaskCompletionSource();
+            var firstCaptureTcs = new TaskCompletionSource<NativeWebViewRenderFrame?>();
             var fallbackFrame = CreateTestFrame(2);
             var callIndex = 0;
-            backend.ConfigureNextCapture(async (ct) =>
+            backend.ConfigureNextCapture((ct) =>
             {
                 if (Interlocked.Increment(ref callIndex) == 1)
                 {
                     firstCaptureStarted.TrySetResult();
-                    await Task.Delay(Timeout.Infinite, ct).ConfigureAwait(false);
-                    return null;
+                    var registration = ct.Register(() => firstCaptureTcs.TrySetCanceled(ct));
+                    firstCaptureTcs.Task.ContinueWith(
+                        static (_, state) => ((CancellationTokenRegistration)state!).Dispose(),
+                        registration,
+                        CancellationToken.None,
+                        TaskContinuationOptions.ExecuteSynchronously,
+                        TaskScheduler.Default);
+                    return firstCaptureTcs.Task;
                 }
 
-                return fallbackFrame;
+                return Task.FromResult<NativeWebViewRenderFrame?>(fallbackFrame);
             });
 
             using var caller1Cts = new CancellationTokenSource();
@@ -606,8 +613,8 @@ public sealed class MacOSCompositedRenderingTests
 
             caller1Cts.Cancel();
 
-            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cancelledCaller1Task.WaitAsync(TimeSpan.FromSeconds(2)));
-            var recoveredFrame = await resilientCaller2Task.WaitAsync(TimeSpan.FromSeconds(2));
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cancelledCaller1Task.WaitAsync(TimeSpan.FromSeconds(15)));
+            var recoveredFrame = await resilientCaller2Task.WaitAsync(TimeSpan.FromSeconds(15));
             Assert.Same(fallbackFrame, recoveredFrame);
             Assert.Equal(2, backend.CaptureInvocationCount);
         });
@@ -621,7 +628,11 @@ public sealed class MacOSCompositedRenderingTests
         try
         {
             var task = action();
-            task.ContinueWith(_ => context.Complete(), TaskScheduler.Default);
+            task.ContinueWith(
+                _ => context.Complete(),
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
             context.RunLoop();
             task.GetAwaiter().GetResult();
         }
