@@ -51,6 +51,8 @@ public class NativeWebView : NativeControlHost, IDisposable
     private int _windowsTabFocusVersion;
     private (NativeWebViewFocusMoveDirection Direction, bool WaitForDocument)? _pendingWindowsTabFocus;
     private bool _macOSHostEventForwardersAttached;
+    private bool _macOSInputWrapperHidden;
+    private bool _macOSInputRefreshPending;
     private bool _isDisposed;
     private DispatcherTimer? _framePump;
     private WriteableBitmap? _gpuSurfaceBitmap;
@@ -193,7 +195,30 @@ public class NativeWebView : NativeControlHost, IDisposable
     internal void RequestRestoredNativeControlPosition()
     {
         if (!_isDisposed && _isAttached)
-            TryUpdateNativeControlPosition();
+            UpdateMacOSNativeControlPosition();
+    }
+
+    internal void QueueMacOSInputRefresh()
+    {
+        if (!_isAttached ||
+            _isDisposed ||
+            !_macOSInputWrapperHidden ||
+            _macOSInputRefreshPending ||
+            _compositedPresenter is MacOSCompositedPresenter { IsUsingHardwareUnderlay: true })
+        {
+            return;
+        }
+
+        // Avalonia can reposition and show the native attachment after layout.
+        _macOSInputRefreshPending = true;
+        Dispatcher.UIThread.Post(RefreshMacOSInputAfterLayout, DispatcherPriority.Loaded);
+    }
+
+    private void RefreshMacOSInputAfterLayout()
+    {
+        _macOSInputRefreshPending = false;
+        if (!_isDisposed && _isAttached && _macOSInputWrapperHidden)
+            UpdateMacOSInputState();
     }
 
     internal void OnMacOSCompositedPresenterFallback()
@@ -1229,6 +1254,8 @@ public class NativeWebView : NativeControlHost, IDisposable
                 _macOSHost.IsContextMenuEnabled = _controller.IsContextMenuEnabled;
                 _macOSHost.AttachToParent(parent);
                 ApplyRenderModeToNativeHost();
+                UpdateMacOSInputState();
+                QueueMacOSInputRefresh();
                 _compositedPresenter?.Update();
                 // The retained WKWebView keeps its document, history and in-flight navigation.
                 // AttachToParent resumes pending loads without restarting authentication.
@@ -1256,6 +1283,8 @@ public class NativeWebView : NativeControlHost, IDisposable
             ReplayCurrentMacOsNavigationAfterHostAttach();
 
             ApplyRenderModeToNativeHost();
+            UpdateMacOSInputState();
+            QueueMacOSInputRefresh();
             _compositedPresenter?.Update();
             return _macOSHost.PlatformHandle;
         }
@@ -1358,6 +1387,7 @@ public class NativeWebView : NativeControlHost, IDisposable
     {
         base.OnDetachedFromVisualTree(e);
         _isAttached = false;
+        _macOSInputWrapperHidden = false;
         _pendingWindowsTabFocus = null;
         StopFramePump();
         _compositedPresenter?.Dispose();
@@ -1449,6 +1479,13 @@ public class NativeWebView : NativeControlHost, IDisposable
     {
         base.OnPropertyChanged(change);
 
+        if (change.Property == IsEffectivelyEnabledProperty)
+        {
+            UpdateMacOSInputState();
+            QueueMacOSInputRefresh();
+            return;
+        }
+
         if (change.Property == RenderModeProperty)
         {
             ApplyRenderModeState(forceRefresh: true);
@@ -1514,7 +1551,7 @@ public class NativeWebView : NativeControlHost, IDisposable
         {
             if (!macPresenter.IsUsingHardwareUnderlay)
             {
-                TryUpdateNativeControlPosition();
+                UpdateMacOSNativeControlPosition();
                 _macOSHost?.UpdateLayoutForCurrentMode();
             }
 
@@ -1523,7 +1560,7 @@ public class NativeWebView : NativeControlHost, IDisposable
             return;
         }
 
-        TryUpdateNativeControlPosition();
+        UpdateMacOSNativeControlPosition();
         _macOSHost?.UpdateLayoutForCurrentMode();
 
         if (RenderMode == NativeWebViewRenderMode.Embedded)
@@ -1534,6 +1571,38 @@ public class NativeWebView : NativeControlHost, IDisposable
 
         SyncNativeHostCaptureSize();
         _ = CaptureAndRenderFrameAsync();
+    }
+
+    private void UpdateMacOSNativeControlPosition()
+    {
+        TryUpdateNativeControlPosition();
+        UpdateMacOSInputState();
+    }
+
+    private void UpdateMacOSInputState()
+    {
+        if (_isDisposed || _macOSHost is not { IsDisposed: false } host || !IsActiveInstancePresenter)
+            return;
+
+        var enabled = IsEffectivelyEnabled;
+        host.IsInputEnabled = enabled;
+        if (_compositedPresenter is MacOSCompositedPresenter presenter)
+            presenter.UpdateInputEnabled();
+
+        var shouldHideWrapper = host.SuppressCompositedInput;
+        if (_macOSInputWrapperHidden && !shouldHideWrapper)
+        {
+            _macOSInputWrapperHidden = false;
+            if (_compositedPresenter is not MacOSCompositedPresenter { IsUsingHardwareUnderlay: true })
+                TryUpdateNativeControlPosition();
+        }
+
+        if (!enabled && TopLevel.GetTopLevel(this)?.TryGetPlatformHandle() is IMacOSTopLevelPlatformHandle owner)
+        {
+            MacOSNativeWebViewHost.RestoreAvaloniaFocus(host.ViewHandle, owner.NSWindow, owner.NSView);
+            if (host.SuppressCompositedInput && !_isDisposed && IsActiveInstancePresenter)
+                _macOSInputWrapperHidden = host.HideNativeInputWrapper(owner);
+        }
     }
 
     private void ReplayCurrentMacOsNavigationAfterHostAttach()
@@ -2097,6 +2166,8 @@ public class NativeWebView : NativeControlHost, IDisposable
             return;
         }
 
+        if (IsActiveInstancePresenter)
+            _macOSHost.IsInputEnabled = IsEffectivelyEnabled;
         _macOSHost.SetRenderMode(RenderMode);
     }
 
@@ -2149,6 +2220,8 @@ public class NativeWebView : NativeControlHost, IDisposable
         var shouldEnable = ResolveMacOsCompositedPassthroughEnabled();
 
         _macOSHost.SetCompositedPassthrough(shouldEnable);
+        UpdateMacOSInputState();
+        QueueMacOSInputRefresh();
 
         if (_isMacOsCompositedPassthroughActive == shouldEnable)
         {

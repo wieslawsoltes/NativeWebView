@@ -524,6 +524,52 @@ public sealed class MacOSCompositedRenderingTests
     }
 
     [Fact]
+    public void MacOSCompositedPresenter_ComputeBlurredSnapshotWidthInPoints_AlignsAndClampsCorrectly()
+    {
+        // Standard 2x Retina 1000 pt -> 500 pt (1000 px, 4000 bytesPerRow -> 16-byte aligned).
+        Assert.Equal(500d, MacOSCompositedPresenter.ComputeBlurredSnapshotWidthInPoints(1000d, 2d));
+
+        // Odd 2x Retina 1001 pt -> ceil(500.5) = 501 -> aligned up to 504 pt (multiple of 4).
+        Assert.Equal(504d, MacOSCompositedPresenter.ComputeBlurredSnapshotWidthInPoints(1001d, 2d));
+
+        // Tiny control does not upscale beyond control width.
+        Assert.Equal(3d, MacOSCompositedPresenter.ComputeBlurredSnapshotWidthInPoints(3d, 2d));
+
+        // 1x display or invalid dimensions return 0 (use native width).
+        Assert.Equal(0d, MacOSCompositedPresenter.ComputeBlurredSnapshotWidthInPoints(1000d, 1d));
+        Assert.Equal(0d, MacOSCompositedPresenter.ComputeBlurredSnapshotWidthInPoints(0d, 2d));
+        Assert.Equal(0d, MacOSCompositedPresenter.ComputeBlurredSnapshotWidthInPoints(double.NaN, 2d));
+        Assert.Equal(0d, MacOSCompositedPresenter.ComputeBlurredSnapshotWidthInPoints(1000d, double.PositiveInfinity));
+    }
+
+    [Fact]
+    public void MacOSUnderlayHost_ScrollGesturePhaseHelpers_ClassifyStartAndTerminalEvents()
+    {
+        const nuint began = 1u << 0;
+        const nuint changed = 1u << 2;
+        const nuint ended = 1u << 3;
+        const nuint cancelled = 1u << 4;
+        const nuint mayBegin = 1u << 5;
+
+        // Fresh discrete wheel (phase=0, momentum=0) and trackpad begin/mayBegin start a gesture.
+        Assert.True(MacOSUnderlayHost.IsScrollGestureStart(0, 0));
+        Assert.True(MacOSUnderlayHost.IsScrollGestureStart(began, 0));
+        Assert.True(MacOSUnderlayHost.IsScrollGestureStart(mayBegin, 0));
+        Assert.False(MacOSUnderlayHost.IsScrollGestureStart(changed, 0));
+        Assert.False(MacOSUnderlayHost.IsScrollGestureStart(0, began));
+        Assert.False(MacOSUnderlayHost.IsScrollGestureStart(0, changed));
+
+        // Finger lift (phase=ended, momentum=0) is NOT terminal because momentum may immediately follow.
+        Assert.False(MacOSUnderlayHost.IsScrollGestureTerminal(ended, 0));
+        Assert.False(MacOSUnderlayHost.IsScrollGestureTerminal(changed, 0));
+
+        // Cancelled gesture or momentum end/cancel IS terminal.
+        Assert.True(MacOSUnderlayHost.IsScrollGestureTerminal(cancelled, 0));
+        Assert.True(MacOSUnderlayHost.IsScrollGestureTerminal(0, ended));
+        Assert.True(MacOSUnderlayHost.IsScrollGestureTerminal(0, cancelled));
+    }
+
+    [Fact]
     public async Task CaptureRenderFrameAsync_CoalescesConcurrentCallersOntoSingleCapture()
     {
         using var backend = new ControlledFrameSourceBackend();
