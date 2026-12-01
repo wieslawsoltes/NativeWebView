@@ -1016,14 +1016,20 @@ internal sealed class MacOSUnderlayHost : IDisposable
                         }
                         else
                         {
-                            for (var i = 0; i < _hosts.Count; i++)
-                                _hosts[i].RestoreAvnViewFirstResponderIfOwned();
+                            for (var i = _hosts.Count - 1; i >= 0; i--)
+                            {
+                                if (i < _hosts.Count)
+                                    _hosts[i].RestoreAvnViewFirstResponderIfOwned();
+                            }
                         }
 
                         return nsEvent;
                     }
 
-                    if (eventType == EventTypeMouseMoved)
+                    if (eventType is EventTypeMouseMoved or
+                        EventTypeLeftMouseDragged or EventTypeRightMouseDragged or EventTypeOtherMouseDragged or
+                        EventTypeLeftMouseUp or EventTypeRightMouseUp or EventTypeOtherMouseUp or
+                        EventTypeMagnify or EventTypeSmartMagnify or EventTypeBeginGesture or EventTypeEndGesture)
                     {
                         FindPassThroughHost(nativeLoc)?.NotifyNativeActivity();
                     }
@@ -1210,6 +1216,12 @@ internal sealed class MacOSUnderlayHost : IDisposable
         [ThreadStatic]
         private static int t_hitTestDepth;
 
+        [ThreadStatic]
+        private static IntPtr t_activeHookSelf;
+
+        [ThreadStatic]
+        private static IntPtr t_activeHookClass;
+
         public static bool Register(IntPtr avnViewHandle, WindowEventRouter router)
         {
             if (avnViewHandle == IntPtr.Zero || !Native.IsMainThread())
@@ -1221,7 +1233,8 @@ internal sealed class MacOSUnderlayHost : IDisposable
 
             lock (Lock)
             {
-                if (!HookedClasses.ContainsKey(cls))
+                if (!HookedClasses.ContainsKey(cls) &&
+                    Native.class_getMethodImplementation(cls, Native.SelHitTest) != CallbackImp)
                 {
                     var superClass = Native.class_getSuperclass(cls);
                     if (superClass == IntPtr.Zero)
@@ -1261,47 +1274,71 @@ internal sealed class MacOSUnderlayHost : IDisposable
         [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
         private static IntPtr HitTestCallback(IntPtr self, IntPtr selector, CGPoint pointInSuperview)
         {
+            var isSuperDispatch = t_activeHookSelf == self && t_activeHookClass != IntPtr.Zero;
+            var startClass = isSuperDispatch
+                ? Native.class_getSuperclass(t_activeHookClass)
+                : Native.object_getClass(self);
+
             HookedClass hook = default;
-            var found = false;
+            var hookedClass = IntPtr.Zero;
             lock (Lock)
             {
-                for (var cls = Native.object_getClass(self); cls != IntPtr.Zero; cls = Native.class_getSuperclass(cls))
+                for (var cls = startClass; cls != IntPtr.Zero; cls = Native.class_getSuperclass(cls))
                 {
                     if (HookedClasses.TryGetValue(cls, out hook))
                     {
-                        found = true;
+                        hookedClass = cls;
+                        // Skip chained UsesSuper hooks (e.g. a KVO subclass hooked before its superclass)
+                        // so we dispatch to an unhooked superclass or original IMP instead of recursing.
+                        while (hook.UsesSuper && HookedClasses.TryGetValue(hook.SuperClass, out var superHook))
+                        {
+                            hookedClass = hook.SuperClass;
+                            hook = superHook;
+                        }
                         break;
                     }
                 }
             }
 
             IntPtr originalResult;
-            if (!found)
+            if (hookedClass == IntPtr.Zero)
             {
-                var superClass = Native.class_getSuperclass(Native.object_getClass(self));
-                if (superClass == IntPtr.Zero)
+                var fallbackSuper = startClass != IntPtr.Zero ? Native.class_getSuperclass(startClass) : IntPtr.Zero;
+                if (fallbackSuper == IntPtr.Zero)
                     return IntPtr.Zero;
 
-                var super = new Native.ObjCSuper(self, superClass);
-                originalResult = Native.objc_msgSendSuper_IntPtr_CGPoint(ref super, selector, pointInSuperview);
-                return originalResult;
+                var super = new Native.ObjCSuper(self, fallbackSuper);
+                return Native.objc_msgSendSuper_IntPtr_CGPoint(ref super, selector, pointInSuperview);
             }
 
-            if (hook.UsesSuper)
+            var prevSelf = t_activeHookSelf;
+            var prevClass = t_activeHookClass;
+            t_activeHookSelf = self;
+            t_activeHookClass = hookedClass;
+            try
             {
-                var super = new Native.ObjCSuper(self, hook.SuperClass);
-                originalResult = Native.objc_msgSendSuper_IntPtr_CGPoint(ref super, selector, pointInSuperview);
+                if (hook.UsesSuper)
+                {
+                    var super = new Native.ObjCSuper(self, hook.SuperClass);
+                    originalResult = Native.objc_msgSendSuper_IntPtr_CGPoint(ref super, selector, pointInSuperview);
+                }
+                else
+                {
+                    originalResult = ((delegate* unmanaged[Cdecl]<IntPtr, IntPtr, CGPoint, IntPtr>)hook.OriginalImp)(
+                        self,
+                        selector,
+                        pointInSuperview);
+                }
             }
-            else
+            finally
             {
-                originalResult = ((delegate* unmanaged[Cdecl]<IntPtr, IntPtr, CGPoint, IntPtr>)hook.OriginalImp)(
-                    self,
-                    selector,
-                    pointInSuperview);
+                t_activeHookSelf = prevSelf;
+                t_activeHookClass = prevClass;
             }
 
-            // Never suppress hit-testing on native child views sitting above AvnView, or when outside AvnView.
-            if (originalResult != self || t_hitTestDepth > 0 || !Native.IsMainThread())
+            // Never suppress hit-testing during an inner [super hitTest:] dispatch, on native child views
+            // sitting above AvnView, or when outside AvnView.
+            if (isSuperDispatch || originalResult != self || t_hitTestDepth > 0 || !Native.IsMainThread())
                 return originalResult;
 
             if (!RoutersByAvnView.TryGetValue(self, out var router))
@@ -1614,6 +1651,9 @@ internal sealed class MacOSUnderlayHost : IDisposable
 
         [DllImport("/usr/lib/libobjc.A.dylib")]
         public static extern IntPtr class_getInstanceMethod(IntPtr cls, IntPtr selector);
+
+        [DllImport("/usr/lib/libobjc.A.dylib")]
+        public static extern IntPtr class_getMethodImplementation(IntPtr cls, IntPtr selector);
 
         [DllImport("/usr/lib/libobjc.A.dylib")]
         public static extern byte class_addMethod(IntPtr cls, IntPtr selector, IntPtr imp, string types);

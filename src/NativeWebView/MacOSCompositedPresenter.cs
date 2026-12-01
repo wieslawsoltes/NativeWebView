@@ -572,7 +572,7 @@ internal sealed class MacOSCompositedPresenter : INativeWebViewCompositedPresent
 
     private bool IsPointTargetingOwner(Point avaloniaPoint)
     {
-        if (_disposed || !_underlayActive || !CanCapture())
+        if (_disposed || (!_underlayActive && _underlayHost is not { IsActive: true }) || !CanCapture())
             return false;
 
         if (_topLevel.InputHitTest(avaloniaPoint) is not Visual hitVisual)
