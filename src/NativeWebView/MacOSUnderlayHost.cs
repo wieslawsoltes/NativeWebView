@@ -25,6 +25,8 @@ internal sealed class MacOSUnderlayHost : IDisposable
     private const ulong EventTypeMouseMoved = 5;
     private const ulong EventTypeLeftMouseDragged = 6;
     private const ulong EventTypeRightMouseDragged = 7;
+    private const ulong EventTypeMouseEntered = 8;
+    private const ulong EventTypeMouseExited = 9;
     private const ulong EventTypeBeginGesture = 19;
     private const ulong EventTypeEndGesture = 20;
     private const ulong EventTypeScrollWheel = 22;
@@ -33,6 +35,8 @@ internal sealed class MacOSUnderlayHost : IDisposable
     private const ulong EventTypeOtherMouseDragged = 27;
     private const ulong EventTypeMagnify = 30;
     private const ulong EventTypeSmartMagnify = 32;
+    private const ulong TrackingMouseEnteredAndExited = 1UL << 0;
+    private const ulong TrackingMouseMoved = 1UL << 1;
     private const nuint ScrollPhaseBegan = 1u << 0;
     private const nuint ScrollPhaseEnded = 1u << 3;
     private const nuint ScrollPhaseCancelled = 1u << 4;
@@ -46,6 +50,7 @@ internal sealed class MacOSUnderlayHost : IDisposable
         (1UL << (int)EventTypeMouseMoved) |
         (1UL << (int)EventTypeLeftMouseDragged) |
         (1UL << (int)EventTypeRightMouseDragged) |
+        (1UL << (int)EventTypeMouseExited) |
         (1UL << (int)EventTypeBeginGesture) |
         (1UL << (int)EventTypeEndGesture) |
         (1UL << (int)EventTypeScrollWheel) |
@@ -500,7 +505,8 @@ internal sealed class MacOSUnderlayHost : IDisposable
 
     private void ResetHoverAndCapture()
     {
-        _pointerOverWebView = false;
+        if (_pointerOverWebView)
+            DispatchTrackingMouseExited(default, IntPtr.Zero);
         ClearActiveMouseTarget();
     }
 
@@ -657,24 +663,18 @@ internal sealed class MacOSUnderlayHost : IDisposable
                 EnsureWindowKeyAndFirstResponder(webView);
                 SetActiveMouseTarget(hitTarget, EventTypeLeftMouseDown);
                 DispatchRetainedEvent(hitTarget, Native.SelMouseDown, nsEvent);
-                if (((ulong)Native.SendNUInt(Native.NSEventClass, Native.SelPressedMouseButtons) & 1UL) == 0)
-                    ClearActiveMouseTarget();
                 return true;
 
             case EventTypeRightMouseDown:
                 EnsureWindowKeyAndFirstResponder(webView);
                 SetActiveMouseTarget(hitTarget, EventTypeRightMouseDown);
                 DispatchRetainedEvent(hitTarget, Native.SelRightMouseDown, nsEvent);
-                if (((ulong)Native.SendNUInt(Native.NSEventClass, Native.SelPressedMouseButtons) & 2UL) == 0)
-                    ClearActiveMouseTarget();
                 return true;
 
             case EventTypeOtherMouseDown:
                 EnsureWindowKeyAndFirstResponder(webView);
                 SetActiveMouseTarget(hitTarget, EventTypeOtherMouseDown);
                 DispatchRetainedEvent(hitTarget, Native.SelOtherMouseDown, nsEvent);
-                if ((ulong)Native.SendNUInt(Native.NSEventClass, Native.SelPressedMouseButtons) == 0)
-                    ClearActiveMouseTarget();
                 return true;
 
             case EventTypeScrollWheel:
@@ -685,7 +685,7 @@ internal sealed class MacOSUnderlayHost : IDisposable
             {
                 var wasOver = _pointerOverWebView;
                 _pointerOverWebView = true;
-                DispatchRetainedEvent(hitTarget, Native.SelMouseMoved, nsEvent);
+                DispatchTrackingMouseMoved(webView, hitTarget, nsEvent, locInWindow, entering: !wasOver);
                 // Let the single transition event reach Avalonia so overlay buttons clear :pointerover,
                 // then consume subsequent moves so Avalonia does not overwrite WKWebView's cursor.
                 passThroughToAvalonia = !wasOver;
@@ -722,6 +722,124 @@ internal sealed class MacOSUnderlayHost : IDisposable
 
     private void RestoreAvnViewFirstResponderIfOwned() =>
         MacOSNativeWebViewHost.RestoreAvaloniaFocus(_getWebViewHandle(), _windowHandle, _avnViewHandle);
+
+    private void DispatchTrackingMouseMoved(IntPtr webView, IntPtr fallbackTarget, IntPtr nsEvent, CGPoint locInWindow, bool entering)
+    {
+        // Modern WebKit handles hover (:hover, DOM mousemove, tooltips, link previews, and NSCursor
+        // updates) on WKWebView's NSTrackingArea owner (WKMouseTrackingObserver) rather than on
+        // -[WKWebView mouseMoved:]. Dispatch to tracking-area owners via public AppKit APIs.
+        var dispatched = false;
+        var trackingAreas = Native.SendIntPtr(webView, Native.SelTrackingAreas);
+        if (trackingAreas != IntPtr.Zero)
+        {
+            var count = Native.SendNUInt(trackingAreas, Native.SelCount);
+            IntPtr lastOwner = IntPtr.Zero;
+            IntPtr enterEvent = IntPtr.Zero;
+            for (nuint i = 0; i < count; i++)
+            {
+                var area = Native.SendIntPtrNUInt(trackingAreas, Native.SelObjectAtIndex, i);
+                if (area == IntPtr.Zero)
+                    continue;
+
+                var options = (ulong)Native.SendNUInt(area, Native.SelOptions);
+                if ((options & TrackingMouseMoved) == 0)
+                    continue;
+
+                var owner = Native.SendIntPtr(area, Native.SelOwner);
+                if (owner == IntPtr.Zero || owner == lastOwner)
+                    continue;
+                lastOwner = owner;
+
+                if (entering && Native.SendBoolIntPtr(owner, Native.SelRespondsToSelector, Native.SelMouseEntered))
+                {
+                    if (enterEvent == IntPtr.Zero)
+                        enterEvent = CreateSyntheticEnterExitEvent(EventTypeMouseEntered, locInWindow, nsEvent);
+                    if (enterEvent != IntPtr.Zero)
+                        DispatchRetainedEvent(owner, Native.SelMouseEntered, enterEvent);
+                }
+
+                if (Native.SendBoolIntPtr(owner, Native.SelRespondsToSelector, Native.SelMouseMoved))
+                {
+                    DispatchRetainedEvent(owner, Native.SelMouseMoved, nsEvent);
+                    dispatched = true;
+                }
+            }
+        }
+
+        if (!dispatched)
+            DispatchRetainedEvent(fallbackTarget, Native.SelMouseMoved, nsEvent);
+    }
+
+    private void DispatchTrackingMouseExited(CGPoint locInWindow, IntPtr sourceEvent)
+    {
+        if (!_pointerOverWebView)
+            return;
+
+        _pointerOverWebView = false;
+        if (Volatile.Read(ref _disposeState) != 0 || !Native.IsMainThread() || _windowHandle == IntPtr.Zero)
+            return;
+
+        var webView = _getWebViewHandle();
+        if (webView == IntPtr.Zero)
+            return;
+
+        var trackingAreas = Native.SendIntPtr(webView, Native.SelTrackingAreas);
+        if (trackingAreas == IntPtr.Zero)
+            return;
+
+        var count = Native.SendNUInt(trackingAreas, Native.SelCount);
+        IntPtr lastOwner = IntPtr.Zero;
+        IntPtr exitEvent = IntPtr.Zero;
+        for (nuint i = 0; i < count; i++)
+        {
+            var area = Native.SendIntPtrNUInt(trackingAreas, Native.SelObjectAtIndex, i);
+            if (area == IntPtr.Zero)
+                continue;
+
+            var options = (ulong)Native.SendNUInt(area, Native.SelOptions);
+            if ((options & (TrackingMouseMoved | TrackingMouseEnteredAndExited)) == 0)
+                continue;
+
+            var owner = Native.SendIntPtr(area, Native.SelOwner);
+            if (owner == IntPtr.Zero || owner == lastOwner)
+                continue;
+            lastOwner = owner;
+
+            if (Native.SendBoolIntPtr(owner, Native.SelRespondsToSelector, Native.SelMouseExited))
+            {
+                if (exitEvent == IntPtr.Zero)
+                    exitEvent = CreateSyntheticEnterExitEvent(EventTypeMouseExited, locInWindow, sourceEvent);
+                if (exitEvent != IntPtr.Zero)
+                    DispatchRetainedEvent(owner, Native.SelMouseExited, exitEvent);
+            }
+        }
+    }
+
+    private IntPtr CreateSyntheticEnterExitEvent(ulong eventType, CGPoint locInWindow, IntPtr sourceEvent)
+    {
+        if (_windowHandle == IntPtr.Zero)
+            return IntPtr.Zero;
+
+        var modifierFlags = sourceEvent != IntPtr.Zero
+            ? Native.SendNUInt(sourceEvent, Native.SelModifierFlags)
+            : (nuint)0;
+        var timestamp = sourceEvent != IntPtr.Zero
+            ? Native.SendDouble(sourceEvent, Native.SelTimestamp)
+            : 0d;
+        var windowNumber = Native.SendNInt(_windowHandle, Native.SelWindowNumber);
+        return Native.SendEnterExitEvent(
+            Native.NSEventClass,
+            Native.SelEnterExitEvent,
+            (nuint)eventType,
+            locInWindow,
+            modifierFlags,
+            timestamp,
+            windowNumber,
+            IntPtr.Zero,
+            0,
+            0,
+            IntPtr.Zero);
+    }
 
     private static void DispatchRetainedEvent(IntPtr target, IntPtr selector, IntPtr nsEvent)
     {
@@ -795,6 +913,7 @@ internal sealed class MacOSUnderlayHost : IDisposable
         private MacOSUnderlayHost? _nativeScrollTarget;
         private bool _hitTestHookInstalled;
         private int _dispatchDepth;
+        private int _nestedEventCount;
 
         private WindowEventRouter(IntPtr windowHandle, IntPtr avnViewHandle)
         {
@@ -954,7 +1073,10 @@ internal sealed class MacOSUnderlayHost : IDisposable
 
             // Pass through during nested AppKit tracking loops (CoreDrag, NSMenu, <select> popups).
             if (_dispatchDepth > 0)
+            {
+                _nestedEventCount++;
                 return nsEvent;
+            }
 
             if (Native.SendIntPtr(nsEvent, Native.SelWindow) != _windowHandle)
                 return nsEvent;
@@ -979,71 +1101,20 @@ internal sealed class MacOSUnderlayHost : IDisposable
             _dispatchDepth++;
             try
             {
-                // When AvnView.hitTest: passes through natively to WKWebView, AppKit handles mouse,
-                // hover, cursor updates (WKMouseTrackingObserver), scroll, gestures, and drag-and-drop
-                // directly. Only track blocked scroll momentum, wake snapshot pacing, and restore
-                // AvnView firstResponder when clicking Avalonia UI.
-                if (_hitTestHookInstalled)
-                {
-                    var nativeLoc = Native.SendCGPoint(nsEvent, Native.SelLocationInWindow);
-                    if (eventType == EventTypeScrollWheel)
-                    {
-                        if (TryHandleBlockedScroll(nsEvent, nativeLoc))
-                            return IntPtr.Zero;
-
-                        var targetHost = FindPassThroughHost(nativeLoc);
-                        if (targetHost is not null)
-                        {
-                            var phase = Native.SendNUInt(nsEvent, Native.SelPhase);
-                            var momentum = Native.SendNUInt(nsEvent, Native.SelMomentumPhase);
-                            _nativeScrollTarget = IsScrollGestureTerminal(phase, momentum) ? null : targetHost;
-                            targetHost.NotifyNativeActivity();
-                        }
-                        else
-                        {
-                            _nativeScrollTarget = null;
-                        }
-
-                        return nsEvent;
-                    }
-
-                    if (eventType is EventTypeLeftMouseDown or EventTypeRightMouseDown or EventTypeOtherMouseDown)
-                    {
-                        var targetHost = FindPassThroughHost(nativeLoc);
-                        if (targetHost is not null)
-                        {
-                            targetHost.NotifyNativeActivity();
-                        }
-                        else
-                        {
-                            for (var i = _hosts.Count - 1; i >= 0; i--)
-                            {
-                                if (i < _hosts.Count)
-                                    _hosts[i].RestoreAvnViewFirstResponderIfOwned();
-                            }
-                        }
-
-                        return nsEvent;
-                    }
-
-                    if (eventType is EventTypeMouseMoved or
-                        EventTypeLeftMouseDragged or EventTypeRightMouseDragged or EventTypeOtherMouseDragged or
-                        EventTypeLeftMouseUp or EventTypeRightMouseUp or EventTypeOtherMouseUp or
-                        EventTypeMagnify or EventTypeSmartMagnify or EventTypeBeginGesture or EventTypeEndGesture)
-                    {
-                        FindPassThroughHost(nativeLoc)?.NotifyNativeActivity();
-                    }
-
-                    return nsEvent;
-                }
-
-                // Fallback when AvnView hitTest passthrough is unavailable: route events manually.
+                // AvnViewHitTestBridge handles public -[AvnView hitTest:] queries (such as NSTrackingArea /
+                // WKMouseTrackingObserver hover & cursor updates), while NSWindow.sendEvent: on macOS can
+                // bypass dynamically added hitTest: on an already-created AvnView. Route mouse, scroll,
+                // and gesture events through the local monitor so clicks, focus, typing, and drags always
+                // reach WKWebView reliably.
                 // First give any host holding an active drag capture the chance to handle Dragged/Up.
                 for (var i = 0; i < _hosts.Count; i++)
                 {
                     var host = _hosts[i];
                     if (host.HasActiveCapture && host.TryHandleCapturedEvent(eventType, nsEvent))
+                    {
+                        host.NotifyNativeActivity();
                         return IntPtr.Zero;
+                    }
                 }
 
                 var locInWindow = Native.SendCGPoint(nsEvent, Native.SelLocationInWindow);
@@ -1052,6 +1123,7 @@ internal sealed class MacOSUnderlayHost : IDisposable
 
                 MacOSUnderlayHost? handledBy = null;
                 var passThrough = false;
+                var nestedBefore = _nestedEventCount;
 
                 for (var i = 0; i < _hosts.Count; i++)
                 {
@@ -1065,12 +1137,23 @@ internal sealed class MacOSUnderlayHost : IDisposable
 
                 if (handledBy is not null)
                 {
+                    if (_nestedEventCount != nestedBefore &&
+                        eventType is EventTypeLeftMouseDown or EventTypeRightMouseDown or EventTypeOtherMouseDown &&
+                        (ulong)Native.SendNUInt(Native.NSEventClass, Native.SelPressedMouseButtons) == 0)
+                    {
+                        // A nested modal loop (e.g. HTML <select>, CoreDrag, or native context menu)
+                        // already consumed the matching mouse-up inside mouseDown:.
+                        handledBy.ClearActiveMouseTarget();
+                    }
+
                     if (eventType == EventTypeScrollWheel)
                     {
                         var phase = Native.SendNUInt(nsEvent, Native.SelPhase);
                         var momentum = Native.SendNUInt(nsEvent, Native.SelMomentumPhase);
                         _nativeScrollTarget = IsScrollGestureTerminal(phase, momentum) ? null : handledBy;
                     }
+
+                    handledBy.NotifyNativeActivity();
 
                     // Clear stale hover/capture on sibling hosts in the same window.
                     for (var i = 0; i < _hosts.Count; i++)
@@ -1089,17 +1172,24 @@ internal sealed class MacOSUnderlayHost : IDisposable
                 // Event targets Avalonia UI (overlay, toolbar, tab, etc.): clear WebView hover state
                 // and restore AvnView firstResponder on clicks if any WebView currently owns focus.
                 var isMouseDown = eventType is EventTypeLeftMouseDown or EventTypeRightMouseDown or EventTypeOtherMouseDown;
-                for (var i = 0; i < _hosts.Count; i++)
+                for (var i = _hosts.Count - 1; i >= 0; i--)
                 {
+                    if (i >= _hosts.Count)
+                        continue;
+
                     var host = _hosts[i];
                     if (isMouseDown)
                     {
                         host.ClearActiveMouseTarget();
                         host.RestoreAvnViewFirstResponderIfOwned();
                     }
-                    else if (eventType == EventTypeMouseMoved)
+                    else if (eventType is EventTypeMouseMoved or EventTypeMouseExited && host._pointerOverWebView)
                     {
-                        host._pointerOverWebView = false;
+                        if (eventType == EventTypeMouseMoved ||
+                            !host.ContainsTopLevelPoint(host.ConvertWindowPointToAvalonia(locInWindow)))
+                        {
+                            host.DispatchTrackingMouseExited(locInWindow, nsEvent);
+                        }
                     }
                 }
 
@@ -1109,18 +1199,6 @@ internal sealed class MacOSUnderlayHost : IDisposable
             {
                 _dispatchDepth--;
             }
-        }
-
-        private MacOSUnderlayHost? FindPassThroughHost(CGPoint locInWindow)
-        {
-            for (var i = 0; i < _hosts.Count; i++)
-            {
-                var host = _hosts[i];
-                if (host.ShouldPassThroughHitTest(host.ConvertWindowPointToAvalonia(locInWindow)))
-                    return host;
-            }
-
-            return null;
         }
 
         private bool TryHandleBlockedScroll(IntPtr nsEvent, CGPoint locInWindow)
@@ -1598,8 +1676,15 @@ internal sealed class MacOSUnderlayHost : IDisposable
         public static readonly IntPtr SelAddLocalMonitorForEventsMatchingMaskHandler = sel_registerName("addLocalMonitorForEventsMatchingMask:handler:");
         public static readonly IntPtr SelRemoveMonitor = sel_registerName("removeMonitor:");
         public static readonly IntPtr SelWindow = sel_registerName("window");
+        public static readonly IntPtr SelWindowNumber = sel_registerName("windowNumber");
         public static readonly IntPtr SelType = sel_registerName("type");
+        public static readonly IntPtr SelModifierFlags = sel_registerName("modifierFlags");
+        public static readonly IntPtr SelTimestamp = sel_registerName("timestamp");
         public static readonly IntPtr SelLocationInWindow = sel_registerName("locationInWindow");
+        public static readonly IntPtr SelTrackingAreas = sel_registerName("trackingAreas");
+        public static readonly IntPtr SelOptions = sel_registerName("options");
+        public static readonly IntPtr SelOwner = sel_registerName("owner");
+        public static readonly IntPtr SelEnterExitEvent = sel_registerName("enterExitEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:trackingNumber:userData:");
         public static readonly IntPtr SelHitTest = sel_registerName("hitTest:");
         public static readonly IntPtr SelInvalidateCursorRectsForView = sel_registerName("invalidateCursorRectsForView:");
         public static readonly IntPtr SelMakeFirstResponder = sel_registerName("makeFirstResponder:");
@@ -1613,6 +1698,8 @@ internal sealed class MacOSUnderlayHost : IDisposable
         public static readonly IntPtr SelOtherMouseUp = sel_registerName("otherMouseUp:");
         public static readonly IntPtr SelOtherMouseDragged = sel_registerName("otherMouseDragged:");
         public static readonly IntPtr SelMouseMoved = sel_registerName("mouseMoved:");
+        public static readonly IntPtr SelMouseEntered = sel_registerName("mouseEntered:");
+        public static readonly IntPtr SelMouseExited = sel_registerName("mouseExited:");
         public static readonly IntPtr SelPressedMouseButtons = sel_registerName("pressedMouseButtons");
         public static readonly IntPtr SelScrollWheel = sel_registerName("scrollWheel:");
         public static readonly IntPtr SelPhase = sel_registerName("phase");
@@ -1669,6 +1756,26 @@ internal sealed class MacOSUnderlayHost : IDisposable
 
         [DllImport("/usr/lib/libobjc.A.dylib", EntryPoint = "objc_msgSend")]
         public static extern nuint SendNUInt(IntPtr r, IntPtr s);
+
+        [DllImport("/usr/lib/libobjc.A.dylib", EntryPoint = "objc_msgSend")]
+        public static extern nint SendNInt(IntPtr r, IntPtr s);
+
+        [DllImport("/usr/lib/libobjc.A.dylib", EntryPoint = "objc_msgSend")]
+        public static extern double SendDouble(IntPtr r, IntPtr s);
+
+        [DllImport("/usr/lib/libobjc.A.dylib", EntryPoint = "objc_msgSend")]
+        public static extern IntPtr SendEnterExitEvent(
+            IntPtr receiver,
+            IntPtr selector,
+            nuint type,
+            CGPoint location,
+            nuint modifierFlags,
+            double timestamp,
+            nint windowNumber,
+            IntPtr context,
+            nint eventNumber,
+            nint trackingNumber,
+            IntPtr userData);
 
         [DllImport("/usr/lib/libobjc.A.dylib", EntryPoint = "objc_msgSend")]
         private static extern byte objc_msgSend_Byte(IntPtr r, IntPtr s);

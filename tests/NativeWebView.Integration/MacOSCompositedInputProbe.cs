@@ -47,6 +47,191 @@ internal static class MacOSCompositedInputProbe
             }
             if (hasHardwareUnderlay && (Send(owner.NSWindow, Selector("occlusionState")).ToInt64() & 2) != 0)
             {
+                await WaitForAsync(() => IsDescendantOf(HitTestCenter(webView, topLevel, owner), browser.Handle),
+                    "The enabled hardware underlay did not receive AppKit hit tests.", cancellationToken);
+
+                // Verify real mouse click, firstResponder focus, keyboard typing, hover, and cursor updates
+                // through NSApplication's event monitor and runloop while WKWebView is in the hardware underlay.
+                if (SendBool(owner.NSWindow, Selector("isKeyWindow")) != 0)
+                {
+                    await webView.ExecuteScriptAsync(
+                        """
+                        (() => {
+                            const input = document.createElement('input');
+                            input.id = '__nwv_probe_input';
+                            input.style.cssText = 'position:fixed;inset:0;width:100%;height:100%;z-index:2147483647;opacity:0.01';
+                            window.__nwvProbeClicks = 0;
+                            input.addEventListener('click', () => { window.__nwvProbeClicks++; });
+                            document.body.appendChild(input);
+                        })();
+                        """,
+                        cancellationToken).ConfigureAwait(true);
+                    try
+                    {
+                        await Task.Delay(100, cancellationToken).ConfigureAwait(true);
+                        _ = SendBool(owner.NSWindow, Selector("makeFirstResponder:"), owner.NSView);
+                        var winPt = GetCenterInWindow(webView, topLevel, owner);
+                        var winNum = SendNInt(owner.NSWindow, Selector("windowNumber"));
+                        var nsEventCls = GetClass("NSEvent");
+                        var nsApp = Send(GetClass("NSApplication"), Selector("sharedApplication"));
+                        var downEv = CreateMouseEvent(
+                            nsEventCls,
+                            Selector("mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:"),
+                            1,
+                            winPt,
+                            0,
+                            0,
+                            winNum,
+                            IntPtr.Zero,
+                            1,
+                            1,
+                            1.0f);
+                        var upEv = CreateMouseEvent(
+                            nsEventCls,
+                            Selector("mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:"),
+                            2,
+                            winPt,
+                            0,
+                            0,
+                            winNum,
+                            IntPtr.Zero,
+                            1,
+                            1,
+                            0.0f);
+                        PostEvent(nsApp, Selector("postEvent:atStart:"), downEv, 0);
+                        PostEvent(nsApp, Selector("postEvent:atStart:"), upEv, 0);
+
+                        await WaitForAsync(
+                            () => IsDescendantOf(Send(owner.NSWindow, Selector("firstResponder")), browser.Handle),
+                            "Clicking the enabled hardware underlay did not transfer native firstResponder focus to WKWebView.",
+                            cancellationToken).ConfigureAwait(true);
+
+                        await WaitForAsync(
+                            async () => await webView.ExecuteScriptAsync(
+                                "window.__nwvProbeClicks === 1 && document.activeElement && document.activeElement.id === '__nwv_probe_input'",
+                                cancellationToken).ConfigureAwait(true) == "true",
+                            "Clicking the enabled hardware underlay did not fire DOM click or focus the textbox.",
+                            cancellationToken).ConfigureAwait(true);
+
+                        var chars = CreateNSString("a");
+                        try
+                        {
+                            var keyDown = CreateKeyEvent(
+                                nsEventCls,
+                                Selector("keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:"),
+                                10,
+                                winPt,
+                                0,
+                                0,
+                                winNum,
+                                IntPtr.Zero,
+                                chars,
+                                chars,
+                                0,
+                                0);
+                            PostEvent(nsApp, Selector("postEvent:atStart:"), keyDown, 0);
+                        }
+                        finally
+                        {
+                            if (chars != IntPtr.Zero)
+                                SendVoid(chars, Selector("release"));
+                        }
+
+                        await WaitForAsync(
+                            async () => await webView.ExecuteScriptAsync(
+                                "document.getElementById('__nwv_probe_input')?.value === 'a'",
+                                cancellationToken).ConfigureAwait(true) == "true",
+                            "Typing into a focused textbox inside the hardware underlay did not insert text.",
+                            cancellationToken).ConfigureAwait(true);
+
+                        // Verify hover (:hover, DOM mousemove) and native NSCursor updates over a link, then exit.
+                        await webView.ExecuteScriptAsync(
+                            """
+                            (() => {
+                                document.getElementById('__nwv_probe_input')?.remove();
+                                const link = document.createElement('a');
+                                link.id = '__nwv_probe_link';
+                                link.href = 'https://example.com/';
+                                link.textContent = 'Hover Link';
+                                link.style.cssText = 'position:fixed;inset:0;width:100%;height:100%;z-index:2147483647;display:block;cursor:pointer;background:rgba(0,0,0,0.01)';
+                                window.__nwvProbeMoves = 0;
+                                link.addEventListener('mousemove', () => { window.__nwvProbeMoves++; });
+                                document.body.appendChild(link);
+                            })();
+                            """,
+                            cancellationToken).ConfigureAwait(true);
+                        await Task.Delay(100, cancellationToken).ConfigureAwait(true);
+
+                        var cursorCls = GetClass("NSCursor");
+                        var handCursor = Send(cursorCls, Selector("pointingHandCursor"));
+                        var move1 = CreateMouseEvent(
+                            nsEventCls,
+                            Selector("mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:"),
+                            5,
+                            new NativePoint(winPt.X - 8, winPt.Y),
+                            0,
+                            0,
+                            winNum,
+                            IntPtr.Zero,
+                            2,
+                            0,
+                            0.0f);
+                        var move2 = CreateMouseEvent(
+                            nsEventCls,
+                            Selector("mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:"),
+                            5,
+                            winPt,
+                            0,
+                            0,
+                            winNum,
+                            IntPtr.Zero,
+                            3,
+                            0,
+                            0.0f);
+                        PostEvent(nsApp, Selector("postEvent:atStart:"), move1, 0);
+                        PostEvent(nsApp, Selector("postEvent:atStart:"), move2, 0);
+
+                        await WaitForAsync(
+                            async () => await webView.ExecuteScriptAsync(
+                                "window.__nwvProbeMoves >= 1 && document.getElementById('__nwv_probe_link')?.matches(':hover') === true",
+                                cancellationToken).ConfigureAwait(true) == "true",
+                            "Hovering over a link inside the hardware underlay did not fire DOM mousemove or CSS :hover.",
+                            cancellationToken).ConfigureAwait(true);
+
+                        await WaitForAsync(
+                            () => Send(cursorCls, Selector("currentCursor")) == handCursor,
+                            "Hovering over a link inside the hardware underlay did not update NSCursor to pointingHandCursor.",
+                            cancellationToken).ConfigureAwait(true);
+
+                        var moveOutside = CreateMouseEvent(
+                            nsEventCls,
+                            Selector("mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:"),
+                            5,
+                            new NativePoint(2, 2),
+                            0,
+                            0,
+                            winNum,
+                            IntPtr.Zero,
+                            4,
+                            0,
+                            0.0f);
+                        PostEvent(nsApp, Selector("postEvent:atStart:"), moveOutside, 0);
+
+                        await WaitForAsync(
+                            async () => await webView.ExecuteScriptAsync(
+                                "document.getElementById('__nwv_probe_link')?.matches(':hover') === false",
+                                cancellationToken).ConfigureAwait(true) == "true",
+                            "Moving the pointer off the hardware underlay did not clear CSS :hover.",
+                            cancellationToken).ConfigureAwait(true);
+                    }
+                    finally
+                    {
+                        await webView.ExecuteScriptAsync(
+                            "document.getElementById('__nwv_probe_input')?.remove(); document.getElementById('__nwv_probe_link')?.remove(); delete window.__nwvProbeClicks; delete window.__nwvProbeMoves;",
+                            cancellationToken).ConfigureAwait(true);
+                    }
+                }
+
                 var underlay = Send(browser.Handle, Selector("superview"));
                 var previousUpdateCount = webView.RenderStatistics.CompositedSurfaceUpdateCount;
                 parent.IsEnabled = false;
@@ -165,8 +350,55 @@ internal static class MacOSCompositedInputProbe
         throw new InvalidOperationException(error);
     }
 
+    private static async Task WaitForAsync(Func<Task<bool>> condition, string error, CancellationToken cancellationToken)
+    {
+        for (var attempt = 0; attempt < 40; attempt++)
+        {
+            await Task.Delay(50, cancellationToken).ConfigureAwait(true);
+            if (await condition().ConfigureAwait(true))
+                return;
+        }
+        throw new InvalidOperationException(error);
+    }
+
+    private static IntPtr CreateNSString(string value)
+    {
+        var alloc = Send(GetClass("NSString"), Selector("alloc"));
+        return InitWithUtf8(alloc, Selector("initWithUTF8String:"), value);
+    }
+
     [StructLayout(LayoutKind.Sequential)]
     private readonly record struct NativePoint(double X, double Y);
+
+    private static NativePoint GetCenterInWindow(WebViewControl webView, TopLevel topLevel, IMacOSTopLevelPlatformHandle owner)
+    {
+        var point = webView.TranslatePoint(new Point(webView.Bounds.Width / 2, webView.Bounds.Height / 2), topLevel)!.Value;
+        var y = SendBool(owner.NSView, Selector("isFlipped")) != 0 ? point.Y : topLevel.ClientSize.Height - point.Y;
+        return ConvertPoint(owner.NSView, Selector("convertPoint:toView:"), new NativePoint(point.X, y), IntPtr.Zero);
+    }
+
+    [DllImport(ObjectiveC, EntryPoint = "objc_getClass")]
+    private static extern IntPtr GetClass(string name);
+
+    [DllImport(ObjectiveC, EntryPoint = "objc_msgSend")]
+    private static extern nint SendNInt(IntPtr receiver, IntPtr selector);
+
+    [DllImport(ObjectiveC, EntryPoint = "objc_msgSend")]
+    private static extern void SendVoid(IntPtr receiver, IntPtr selector);
+
+    [DllImport(ObjectiveC, EntryPoint = "objc_msgSend")]
+    private static extern IntPtr CreateMouseEvent(
+        IntPtr receiver,
+        IntPtr selector,
+        nuint type,
+        NativePoint location,
+        nuint modifierFlags,
+        double timestamp,
+        nint windowNumber,
+        IntPtr context,
+        nint eventNumber,
+        nint clickCount,
+        float pressure);
 
     [DllImport(ObjectiveC, EntryPoint = "sel_registerName")]
     private static extern IntPtr Selector(string name);
@@ -182,6 +414,27 @@ internal static class MacOSCompositedInputProbe
 
     [DllImport(ObjectiveC, EntryPoint = "objc_msgSend")]
     private static extern NativePoint ConvertPoint(IntPtr receiver, IntPtr selector, NativePoint point, IntPtr view);
+
+    [DllImport(ObjectiveC, EntryPoint = "objc_msgSend")]
+    private static extern IntPtr InitWithUtf8(IntPtr receiver, IntPtr selector, [MarshalAs(UnmanagedType.LPUTF8Str)] string value);
+
+    [DllImport(ObjectiveC, EntryPoint = "objc_msgSend")]
+    private static extern void PostEvent(IntPtr receiver, IntPtr selector, IntPtr ev, byte atStart);
+
+    [DllImport(ObjectiveC, EntryPoint = "objc_msgSend")]
+    private static extern IntPtr CreateKeyEvent(
+        IntPtr receiver,
+        IntPtr selector,
+        nuint type,
+        NativePoint location,
+        nuint modifierFlags,
+        double timestamp,
+        nint windowNumber,
+        IntPtr context,
+        IntPtr characters,
+        IntPtr charactersIgnoringModifiers,
+        byte isARepeat,
+        ushort keyCode);
 
     [DllImport(ObjectiveC, EntryPoint = "objc_msgSend")]
     private static extern IntPtr HitTest(IntPtr receiver, IntPtr selector, NativePoint point);
